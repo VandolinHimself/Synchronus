@@ -14,11 +14,13 @@
 // installer is never launched, because its silent switch installs the suite.
 #define NOMINMAX
 #include <windows.h>
+#include <tlhelp32.h>
 #include <winhttp.h>
 #include <bcrypt.h>
 #include <UIAutomation.h>
 
 #include "Gui.h"
+#include "Extras.h"
 
 #include <algorithm>
 #include <atomic>
@@ -2223,6 +2225,115 @@ bool PersistScannedCurve(const std::wstring& exe, const std::string& gpuId, cons
     return true;
 }
 
+std::vector<std::wstring> ProfileFiles(const std::wstring& exe) {
+    std::vector<std::wstring> out;
+    const std::wstring dir = ProfilesDir(exe);
+    if (dir.empty()) return out;
+    WIN32_FIND_DATAW fd{};
+    const HANDLE find = FindFirstFileW((dir + L"\\*.cfg").c_str(), &fd);
+    if (find == INVALID_HANDLE_VALUE) return out;
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        out.push_back(dir + L"\\" + fd.cFileName);
+    } while (FindNextFileW(find, &fd));
+    FindClose(find);
+    return out;
+}
+
+bool ClockKey(const std::string& key) {
+    if (FanKey(key)) return false;
+    if (key == "VFCurve" || key == "Curve" || key == "OCCurve" || key == "LockVoltagePoint") return true;
+    if (key.find("Curve") != std::string::npos || key.compare(0, 2, "VF") == 0) return true;
+    return key == "CoreClk" || key == "MemClk" || key == "CoreClkBoost" || key == "MemClkBoost" || key == "CoreVoltage" ||
+           key == "CoreVoltageBoost" || key == "MemVoltage" || key == "MemVoltageBoost";
+}
+
+void StripClockLocks(std::vector<std::string>& lines, const char* section) {
+    const int start = FindHeader(lines, section);
+    if (start < 0) return;
+    const int end = NextHeader(lines, start);
+    for (int i = end - 1; i > start; --i) {
+        std::string key, value;
+        if (SplitKv(lines[i], key, value) && ClockKey(key)) lines.erase(lines.begin() + i);
+    }
+    // Boost of 0 is "no offset". An absolute CoreClk of 0 would be a locked frequency, so those
+    // keys are removed above and not written back.
+    const char* zeros[] = {"CoreClkBoost", "MemClkBoost", "CoreVoltageBoost", "MemVoltageBoost"};
+    for (const char* name : zeros) PutKey(lines, section, std::string(name) + "=0");
+}
+
+std::vector<DWORD> PidsNamed(const wchar_t* exeName) {
+    std::vector<DWORD> out;
+    const HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return out;
+    PROCESSENTRY32W pe{};
+    pe.dwSize = sizeof(pe);
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            if (_wcsicmp(pe.szExeFile, exeName) == 0) out.push_back(pe.th32ProcessID);
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+    return out;
+}
+
+void CloseImage(const wchar_t* exeName) {
+    for (DWORD pid : PidsNamed(exeName)) {
+        EnumWindows(ClosePidWindow, static_cast<LPARAM>(pid));
+        const HANDLE process = OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE, FALSE, pid);
+        if (!process) continue;
+        if (WaitForSingleObject(process, 8000) != WAIT_OBJECT_0) TerminateProcess(process, 0);
+        CloseHandle(process);
+    }
+}
+
+// Profile 1 keeps the scanned curve. Low power points the live Startup section at the
+// card's own defaults and does not pass -profile1, so Afterburner is not what holds
+// the clocks up. High performance copies profile 1 back and applies it.
+std::wstring ApplyAfterburnerModeImpl(bool low) {
+    const std::wstring ab = AfterburnerExe();
+    if (ab.empty()) return {};
+    const std::vector<std::wstring> files = ProfileFiles(ab);
+    if (files.empty()) return {};
+    bool haveCurve = false;
+    bool wrote = false;
+    for (const auto& path : files) {
+        std::string text;
+        if (!ReadFileText(path, text)) continue;
+        auto lines = SplitLines(text);
+        const bool profile = !SectionKeys(lines, "Profile1").empty();
+        if (profile) haveCurve = true;
+        if (low) {
+            if (!SectionKeys(lines, "Defaults").empty()) CopyOcSection(lines, "Defaults", "Startup");
+            StripClockLocks(lines, "Startup");
+        } else if (profile) {
+            CopyOcSection(lines, "Profile1", "Startup");
+        } else {
+            continue;
+        }
+        const bool crlf = text.find("\r\n") != std::string::npos;
+        if (WriteTextFile(path, JoinLines(lines, crlf))) wrote = true;
+    }
+    if (!low && !haveCurve) return {};
+    CloseImage(L"MSIAfterburner.exe");
+    const wchar_t* args = (!low && haveCurve) ? L"-profile1" : L"";
+    Started live = StartShown(ab, args);
+    const bool started = live.ok;
+    CloseStarted(live);
+    std::wstring note;
+    if (low) {
+        note = L"Afterburner is not holding the scanned curve, so the card can drop to its idle clocks and voltage.";
+        if (!started) note += L" Afterburner did not reopen; the curve is still lifted off the live settings.";
+    } else if (haveCurve) {
+        note = started ? L"Afterburner profile 1 is applied again."
+                       : L"Profile 1 was restored for startup, but Afterburner did not reopen.";
+    }
+    if (!ScheduleInteractive(L"Synchronus Afterburner", ab, args) && !note.empty())
+        note += L" The logon task could not be updated.";
+    (void)wrote;
+    return note;
+}
+
 }  // namespace
 
 bool InstallAfterburner(Feed* feed, std::wstring& err) {
@@ -2590,7 +2701,10 @@ bool InstallAfterburner(Feed* feed, std::wstring& err) {
     }
     ConfigureAfterburner(ab);
     DeleteLogonTask(L"MSIAfterburner");
-    if (profileReady) {
+    if (gui::LowPower()) {
+        const std::wstring note = ApplyAfterburnerModeImpl(true);
+        log(note.empty() ? L"Low power is selected. The scanned curve stays in profile 1 and is not applied." : note);
+    } else if (profileReady) {
         Started live = StartShown(ab, L"-profile1");
         if (live.ok) {
             log(L"Applied profile 1 to the current settings.");
@@ -2598,16 +2712,13 @@ bool InstallAfterburner(Feed* feed, std::wstring& err) {
         } else {
             log(L"Profile 1 was saved, but Afterburner did not reopen to apply it.");
         }
-    }
-    const wchar_t* profileArg = profileReady ? L"-profile1" : L"";
-    if (!ScheduleInteractive(L"Synchronus Afterburner", ab, profileArg)) {
-        if (profileReady) {
+        if (!ScheduleInteractive(L"Synchronus Afterburner", ab, L"-profile1")) {
             err = L"Profile 1 was saved, but Afterburner could not be set to apply it at logon.";
             return false;
         }
-        log(L"Could not create the Afterburner logon task.");
-    } else if (profileReady) {
         log(L"Afterburner will start at each logon and apply profile 1.");
+    } else if (!ScheduleInteractive(L"Synchronus Afterburner", ab, L"")) {
+        log(L"Could not create the Afterburner logon task.");
     } else {
         log(L"Afterburner will start at each logon.");
     }
@@ -2624,5 +2735,7 @@ void RemoveAfterburnerStartup() {
     DeleteLogonTask(L"Synchronus Afterburner");
     DeleteLogonTask(L"Synchronus RivaTuner");
 }
+
+std::wstring ApplyAfterburnerPowerMode(bool lowPower) { return ApplyAfterburnerModeImpl(lowPower); }
 
 }  // namespace gui

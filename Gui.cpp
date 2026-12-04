@@ -8591,8 +8591,8 @@ private:
                  DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         NoteTip(r, low ? L"Low power" : L"High performance",
                 busy ? L"Applying this power mode."
-                     : (low ? L"The power settings are written for the least draw. The timer is left to Windows."
-                            : L"The current tune. Clocks, links, and the timer stay awake."));
+                     : (low ? L"The power settings are written for the least draw. The graphics card can drop to its lowest clocks and voltage, and the Afterburner curve is not held on. The timer is left to Windows."
+                            : L"The current tune. Clocks, links, and the timer stay awake. The Afterburner curve is applied."));
         buttons_.push_back({id, r});
         if (over && clickPending_ && PtIn(clickPos_, r) && !busy) {
             StartPowerModeSwitch();

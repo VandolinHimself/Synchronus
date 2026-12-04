@@ -136,6 +136,10 @@ int InstallTrimmedGpuDriver(Feed& feed, GpuDriverOffer& offer);
 // it, runs the NVIDIA OC scanner, and applies the saved settings at every logon.
 bool InstallAfterburner(Feed* feed, std::wstring& err);
 void RemoveAfterburnerStartup();
+// Low power lifts the live Afterburner curve so the GPU can idle. High performance
+// applies profile 1 again. The saved curve is kept either way. Empty when Afterburner
+// has no hardware profile.
+std::wstring ApplyAfterburnerPowerMode(bool lowPower);
 // Empty means the usual ProgramData\Synchronus\drivers folder.
 void SetDriverStoreDir(const std::wstring& dir);
 std::wstring DefaultDriverStoreDir();

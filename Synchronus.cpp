@@ -78,7 +78,7 @@ gui::MeasurePlan gui::MeasurePlanFor(int fidelity) {
 
 namespace {
 
-constexpr wchar_t kVersion[] = L"4.0.1";
+constexpr wchar_t kVersion[] = L"4.0.2";
 constexpr wchar_t kProduct[] = L"Synchronus";
 constexpr wchar_t kCompany[] = L"Lucius & Wayne Systems";
 constexpr wchar_t kCompanyUrl[] = L"https://luciuswayne.com";
@@ -2567,6 +2567,22 @@ const GpuTweak kGpuTweaks[] = {
      L"Level 1 is the highest performance bin PowerMizer will sit in while plugged in.",
      L"PowerMizerLevelAC  \u2192  1", GpuVendor::Nvidia, 1400, GpuTweak::Kind::RegDword,
      kDisplayClass, L"PowerMizerLevelAC", 1, 0, nullptr, true},
+    {L"NV_PMIZERLVL", L"NVIDIA PowerMizer level",
+     L"The same highest bin, written on the level the driver reads when it is not looking at the AC copy.",
+     L"PowerMizerLevel  \u2192  1", GpuVendor::Nvidia, 1400, GpuTweak::Kind::RegDword,
+     kDisplayClass, L"PowerMizerLevel", 1, 0, nullptr, true},
+    {L"NV_PMIZERDC", L"NVIDIA PowerMizer battery level",
+     L"Level 1 on battery as well, so unplugging does not open an idle bin the AC pin closed.",
+     L"PowerMizerLevelDC  \u2192  1", GpuVendor::Nvidia, 1400, GpuTweak::Kind::RegDword,
+     kDisplayClass, L"PowerMizerLevelDC", 1, 0, nullptr, true},
+    {L"NV_CORESLOW", L"NVIDIA core clock slowdown",
+     L"Off. The core clock is not allowed to fall between frames.",
+     L"EnableCoreSlowdown  \u2192  0", GpuVendor::Nvidia, 1400, GpuTweak::Kind::RegDword,
+     kDisplayClass, L"EnableCoreSlowdown", 0, 0, nullptr, true},
+    {L"NV_MEMSLOW", L"NVIDIA memory clock slowdown",
+     L"Off. Memory clock stays up with the core, which is the other half of a card that never idles.",
+     L"EnableMClkSlowdown  \u2192  0", GpuVendor::Nvidia, 1400, GpuTweak::Kind::RegDword,
+     kDisplayClass, L"EnableMClkSlowdown", 0, 0, nullptr, true},
     {L"NV_HDCP", L"NVIDIA HDCP",
      L"HDCP session setup adds a handshake on some Present paths. Disabling it (RMHdcpKeyGlobZero) "
      L"is a common latency trim; protected streaming may then refuse to play.",
@@ -2671,6 +2687,11 @@ const GpuTweak kGpuTweaks[] = {
      L"a common source of 1% low dips on Radeon.",
      L"PP_SclkDeepSleepDisable  \u2192  1", GpuVendor::Amd, 1500, GpuTweak::Kind::RegDword,
      kDisplayClass, L"PP_SclkDeepSleepDisable", 1, 0, nullptr, true},
+    {L"AMD_MSLEEP", L"AMD memory clock deep sleep",
+     L"PP_MclkDeepSleepDisable = 1 keeps the memory clock from collapsing at idle, so the card cannot "
+     L"reach its lowest voltage.",
+     L"PP_MclkDeepSleepDisable  \u2192  1", GpuVendor::Amd, 1400, GpuTweak::Kind::RegDword,
+     kDisplayClass, L"PP_MclkDeepSleepDisable", 1, 0, nullptr, true},
     {L"AMD_STUTTER", L"AMD Stutter Mode",
      L"The driver's 'stutter mode' is a frame-pacing clamp that can add latency. 0 leaves pacing "
      L"to the game / DXGI.",
@@ -2687,26 +2708,38 @@ struct LowGpu {
 
 const LowGpu kLowGpu[] = {
     {L"NV_DPS", 0,
-     L"Dynamic P-states let the GPU drop to a low power bin whenever the queue is idle.",
+     L"Dynamic P-states stay on. The card can fall from its top clocks and voltage to the deepest idle bin on the desktop, and climb again when there is work.",
      L"DisableDynamicPstate  \u2192  0"},
     {L"NV_PERFSRC", 0x3333,
-     L"0x3333 is adaptive. The driver picks the idle level instead of sitting at the maximum.",
+     L"0x3333 is adaptive on AC and on battery. The driver picks the level, including the lowest one, instead of being pinned to the maximum.",
      L"PerfLevelSrc  \u2192  0x3333"},
     {L"NV_PMIZER", 1,
-     L"PowerMizer on is what lets the card clock down between frames.",
+     L"PowerMizer on is what lets the core and memory clocks and the voltage step down at idle.",
      L"PowerMizerEnable  \u2192  1"},
     {L"NV_PMIZERAC", 0,
-     L"0 leaves the plugged-in level to the driver instead of pinning the highest bin.",
+     L"0 does not pin a bin while plugged in. Level 1 is the lock that holds the desktop at the top clocks.",
      L"PowerMizerLevelAC  \u2192  0"},
+    {L"NV_PMIZERLVL", 0,
+     L"The same unlocked level on the value the driver reads when it is not using the AC copy.",
+     L"PowerMizerLevel  \u2192  0"},
+    {L"NV_PMIZERDC", 0,
+     L"Unlocked on battery too, so the idle bin is open either way.",
+     L"PowerMizerLevelDC  \u2192  0"},
+    {L"NV_CORESLOW", 1,
+     L"On. The core clock is allowed to fall when the desktop is idle.",
+     L"EnableCoreSlowdown  \u2192  1"},
+    {L"NV_MEMSLOW", 1,
+     L"On. Memory clock can fall with the core. Leaving it up holds voltage up with it.",
+     L"EnableMClkSlowdown  \u2192  1"},
     {L"NV_PWR", 5,
-     L"5 is Optimal power, the lowest power mode the global NVIDIA profile exposes.",
+     L"5 is Optimal power. That is the driver mode that uses the full range: lowest clocks and voltage at idle, and boost again under load. Prefer maximum performance is what pins P0.",
      L"0x1057EB71  \u2192  Optimal power"},
     {L"NV_PWR2", 5,
      L"The older setting id for the same switch, also Optimal power.",
      L"0x1057E631  \u2192  Optimal power"},
-    {L"NV_P2", 1,
-     L"On forces the lower P2 state, so compute work does not hold the high clocks.",
-     L"0x50166C5E  \u2192  On"},
+    {L"NV_P2", 0,
+     L"Off. Forcing P2 pins one state, so the card cannot reach its deepest idle bin or rise through the whole range. Optimal power does that stepping itself.",
+     L"0x50166C5E  \u2192  Off"},
     {L"NV_VSYNC", 0x47814940,
      L"Force on caps frames at the panel. An uncapped frame rate is the largest GPU power cost while something is on screen.",
      L"0x00A879CF  \u2192  Force on"},
@@ -2728,6 +2761,9 @@ const LowGpu kLowGpu[] = {
     {L"AMD_SLEEP", 0,
      L"0 allows the shader clock to deep-sleep when nothing is drawing.",
      L"PP_SclkDeepSleepDisable  \u2192  0"},
+    {L"AMD_MSLEEP", 0,
+     L"0 allows the memory clock to deep-sleep with the core, which is what lets voltage fall at idle.",
+     L"PP_MclkDeepSleepDisable  \u2192  0"},
 };
 
 const LowGpu* FindLowGpu(const wchar_t* alias) {
@@ -2973,8 +3009,9 @@ bool ApplyGpuTweaks() {
 
     Narrate(L"GPU driver optimization",
             gui::LowPower()
-                ? L"HAGS and the overlay settings stay, and the NVIDIA and AMD power settings are written for "
-                  L"the least draw: dynamic clocks, optimal power, VSync on, ULPS, and power gating."
+                ? L"HAGS and the overlay settings stay. The card is put back on dynamic clocks: Optimal power, "
+                  L"PowerMizer unlocked, core and memory allowed to slow down, and the deepest idle bin open. "
+                  L"It can sit at its lowest clocks and voltage on the desktop and rise again under load."
                 : L"HAGS, overlays off, NVIDIA global 3D (max performance, high-performance filtering, "
                   L"VSync off, ultra low latency, ReBAR, P2 off) and AMD Anti-Lag / ULPS.");
     ReportPhase(L"GPU", L"writing Windows / driver graphics settings");
@@ -6031,6 +6068,7 @@ bool ApplyPowerModeImpl(std::wstring& detail) {
     const int ppm = QuietWriteTable(kPpmTweaks, _countof(kPpmTweaks), L"Ppm", L"PpmApplied");
     const int storage = QuietWriteTable(kStorageTweaks, _countof(kStorageTweaks), L"Pwr", L"StorageApplied");
     const int gpu = QuietWriteGpuPower();
+    const std::wstring afterburner = gui::ApplyAfterburnerPowerMode(low);
     if (low) {
         RunPowerShell(L"Enable-MMAgent -MemoryCompression -ErrorAction SilentlyContinue; exit 0", 40000);
         RegSetDword(HKEY_LOCAL_MACHINE, kAppRegKey, L"MemCompDisabled", 0);
@@ -6052,8 +6090,9 @@ bool ApplyPowerModeImpl(std::wstring& detail) {
     g_ppmDwell = prevDwell;
     g_feed = prevFeed;
 
-    detail = low ? L"Low power. Power Saver, parked cores, GPU idle states, adapter sleep, and the timer left to Windows."
+    detail = low ? L"Low power. Power Saver, parked cores, the graphics card free to idle, adapter sleep, and the timer left to Windows."
                  : L"High performance. Ultimate Performance, awake clocks and links, and the timer hold.";
+    if (!afterburner.empty()) detail += L" " + afterburner;
     if (!planDetail.empty()) detail += L" " + planDetail + L".";
     if (wasBalanced) detail += L" The tuned profile is on, so these values stay applied.";
     if (ppm < 0) detail += L" The processor plan could not be written.";

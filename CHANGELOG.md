@@ -1,6 +1,11 @@
 # Changelog
 
-Current release: **4.0.1**.
+Current release: **4.0.2**.
+
+## 4.0.2 — 2026-12-04
+
+- Low power lets the graphics card leave its top clocks. Dynamic P-states, Optimal power, and PowerMizer are unlocked, and core clock, memory clock, and voltage can fall to the lowest idle bin on the desktop and rise again under load. High performance still holds the card up.
+- The Afterburner curve stays saved as profile 1. Low power stops applying it: the live startup settings go back to the card's own defaults, logon does not pass profile 1, and Afterburner is reopened without the curve. High performance applies profile 1 again.
 
 ## 4.0.1 — 2026-12-04
 
