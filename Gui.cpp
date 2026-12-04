@@ -5655,18 +5655,22 @@ private:
                 if (!HealthNeedsAttention(c.status) || c.repair.empty() || c.repair == L"afterburner") continue;
                 const int times = DriftCount(c.id) + 1;
                 SetDriftCount(c.id, times);
-                bool seen = false;
-                for (const auto& k : kinds) {
-                    if (k == c.repair) seen = true;
-                }
-                if (!seen) kinds.push_back(c.repair);
-                if (times >= 2) {
+                // One repair, then one stronger pass. A value the driver will not keep used to
+                // start the same step again on every health scan.
+                if (times > 2) continue;
+                if (times == 2) {
                     bool already = false;
                     for (const auto& k : harden) {
                         if (k == c.repair) already = true;
                     }
                     if (!already) harden.push_back(c.repair);
+                    continue;
                 }
+                bool seen = false;
+                for (const auto& k : kinds) {
+                    if (k == c.repair) seen = true;
+                }
+                if (!seen) kinds.push_back(c.repair);
             }
         }
         for (const auto& kind : harden) {
@@ -8542,10 +8546,20 @@ private:
         return D2D1::RectF(footer.right - 86.0f, cy - 11.0f, footer.right, cy + 11.0f);
     }
 
+    JobId RunningJob() const {
+        for (int i = 0; i < static_cast<int>(JobId::Count); ++i) {
+            const auto id = static_cast<JobId>(i);
+            if (JobBusy(id)) return id;
+        }
+        return JobId::Count;
+    }
+
     void StartPowerModeSwitch() {
-        if (powerBusy_.load()) return;
-        if (PowerBusy() || JobBusy(JobId::Gpu) || JobBusy(JobId::Memory)) {
-            state_.Log(L"A power step is still running.");
+        const JobId running = RunningJob();
+        if (powerBusy_.load() || running != JobId::Count) {
+            powerWait_ = true;
+            powerWaitSelf_ = powerBusy_.load() && running == JobId::Count;
+            powerWaitJob_ = running;
             return;
         }
         const PowerMode next = LowPower() ? PowerMode::High : PowerMode::Low;
@@ -8594,10 +8608,45 @@ private:
                      : (low ? L"The power settings are written for the least draw. The graphics card can drop to its lowest clocks and voltage, and the Afterburner curve is not held on. The timer is left to Windows."
                             : L"The current tune. Clocks, links, and the timer stay awake. The Afterburner curve is applied."));
         buttons_.push_back({id, r});
-        if (over && clickPending_ && PtIn(clickPos_, r) && !busy) {
+        if (over && clickPending_ && PtIn(clickPos_, r)) {
             StartPowerModeSwitch();
             clickPending_ = false;
         }
+        DrawPowerWait(footer);
+    }
+
+    void DrawPowerWait(const D2D1_RECT_F& footer) {
+        if (!powerWait_) return;
+        const bool self = powerWaitSelf_ || (powerBusy_.load() && powerWaitJob_ == JobId::Count);
+        const bool job = powerWaitJob_ != JobId::Count && JobBusy(powerWaitJob_);
+        if (!self && !job && !powerBusy_.load()) {
+            powerWait_ = false;
+            return;
+        }
+        const JobId id = job ? powerWaitJob_ : JobId::Count;
+        Snapshot jobSnap;
+        if (job) jobs_[static_cast<int>(id)].feed.Snap(jobSnap);
+        double frac = job ? FleetJobFraction(jobSnap) : -1.0;
+        const bool waiting = !job || frac < 0.0;
+        if (self && !job) frac = -1.0;
+        const float pw = 268.0f;
+        const float ph = 78.0f;
+        const float right = std::min(footer.right, powerToggleRect_.right);
+        float left = right - pw;
+        if (left < 12.0f) left = 12.0f;
+        const float bottom = footer.top - 8.0f;
+        const D2D1_RECT_F pane = D2D1::RectF(left, bottom - ph, left + pw, bottom);
+        rd_.FillRound(pane, 10.0f, Alpha(col::panel, 0.96f));
+        rd_.StrokeRound(pane, 10.0f, Alpha(col::cyan, 0.65f), 1.2f);
+        rd_.Text(L"A process is still running", D2D1::RectF(pane.left + 12, pane.top + 8, pane.right - 12, pane.top + 28),
+                 rd_.fSmall.Get(), col::text);
+        const wchar_t* name = self && !job ? L"Power mode" : JobLabel(id);
+        std::wstring line = name;
+        if (job && !jobSnap.detail.empty()) line = jobSnap.detail;
+        rd_.Text(line, D2D1::RectF(pane.left + 12, pane.top + 28, pane.right - 12, pane.top + 46), rd_.fMonoSmall.Get(),
+                 col::muted);
+        const D2D1_RECT_F bar = D2D1::RectF(pane.left + 12, pane.top + 54, pane.right - 12, pane.top + 62);
+        DrawFleetProgressBar(bar, waiting ? 0.0 : frac, waiting);
     }
 
     // ---- particles ----
@@ -8759,6 +8808,9 @@ private:
     D2D1_RECT_F powerToggleRect_{};
     std::thread powerThread_;
     std::atomic<bool> powerBusy_{false};
+    bool powerWait_ = false;
+    bool powerWaitSelf_ = false;
+    JobId powerWaitJob_ = JobId::Count;
     std::mutex powerMsgM_;
     std::wstring powerMsg_;
     bool powerMsgReady_ = false;

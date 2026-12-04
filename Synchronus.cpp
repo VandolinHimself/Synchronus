@@ -78,7 +78,7 @@ gui::MeasurePlan gui::MeasurePlanFor(int fidelity) {
 
 namespace {
 
-constexpr wchar_t kVersion[] = L"4.0.2";
+constexpr wchar_t kVersion[] = L"4.1.1";
 constexpr wchar_t kProduct[] = L"Synchronus";
 constexpr wchar_t kCompany[] = L"Lucius & Wayne Systems";
 constexpr wchar_t kCompanyUrl[] = L"https://luciuswayne.com";
@@ -2793,6 +2793,16 @@ const wchar_t* GpuChange(const GpuTweak& t) {
     return row && row->change ? row->change : t.change;
 }
 
+void NoteGpuKept(const wchar_t* alias, bool kept) {
+    RegSetDword(HKEY_LOCAL_MACHINE, kAppRegKey, Format(L"GpuKeep_%s", alias).c_str(), kept ? 1 : 0);
+}
+
+bool GpuSettingKept(const wchar_t* alias) {
+    DWORD value = 1;
+    if (!RegGetDword(HKEY_LOCAL_MACHINE, kAppRegKey, Format(L"GpuKeep_%s", alias).c_str(), value)) return true;
+    return value != 0;
+}
+
 // ---- NVIDIA NVAPI DRS (already-installed nvapi64.dll) --------------------
 
 using NvStatus = int;
@@ -3003,6 +3013,46 @@ bool TweakApplies(const GpuTweak& t, const gui::GpuProbeView& g) {
     return true;
 }
 
+bool GpuRegistryHolds(const GpuTweak& t, DWORD want, bool& exposed) {
+    exposed = false;
+    if (t.perAdapter) {
+        int readable = 0, matched = 0;
+        for (const auto& key : DisplayAdapterKeys(t.vendor)) {
+            DWORD value = 0;
+            DWORD size = sizeof(value);
+            if (RegGetValueW(HKEY_LOCAL_MACHINE, key.c_str(), t.regName, RRF_RT_REG_DWORD, nullptr, &value, &size) !=
+                ERROR_SUCCESS)
+                continue;
+            ++readable;
+            if (value == want) ++matched;
+        }
+        exposed = readable > 0;
+        return exposed && matched == readable;
+    }
+    const bool userHive = t.regKey && (wcsstr(t.regKey, L"GameBar") || wcsstr(t.regKey, L"CurrentVersion\\GameDVR"));
+    DWORD value = 0;
+    DWORD size = sizeof(value);
+    const HKEY root = userHive ? HKEY_CURRENT_USER : HKEY_LOCAL_MACHINE;
+    exposed = t.regKey && t.regName &&
+              RegGetValueW(root, t.regKey, t.regName, RRF_RT_REG_DWORD, nullptr, &value, &size) == ERROR_SUCCESS;
+    return exposed && value == want;
+}
+
+void RememberGpuReadback(const GpuTweak& t, DWORD want, NvDrs* nv, bool nvOk) {
+    if (t.kind == GpuTweak::Kind::Service) return;
+    bool exposed = false;
+    bool held = false;
+    if (t.kind == GpuTweak::Kind::RegDword) held = GpuRegistryHolds(t, want, exposed);
+    else if (t.kind == GpuTweak::Kind::NvDrs && nv && nvOk) {
+        DWORD now = 0;
+        exposed = nv->Get(t.nvId, now);
+        held = exposed && now == want;
+    }
+    if (!exposed) return;
+    NoteGpuKept(t.alias, held);
+    if (!held) Out(Format(L"    %s did not stay at the written value. It will not be applied again on its own.", t.alias));
+}
+
 bool ApplyGpuTweaks() {
     const gui::GpuProbeView probe = ProbeGpu();
     PrintGpuProbe(probe);
@@ -3119,6 +3169,7 @@ bool ApplyGpuTweaks() {
             }
         }
 
+        if (ok) RememberGpuReadback(t, want, &nv, nvOk);
         steps[i].status = ok ? 2 : 3;
         PublishPpm(steps);
         if (ok) {
@@ -5724,6 +5775,11 @@ void FillTuneChecks(std::vector<gui::HealthCheck>& out, const std::atomic<bool>*
         if (stopped()) break;
         const std::wstring id = std::wstring(L"gpu.") + t.alias;
         const DWORD want = GpuTarget(t);
+        if (!GpuSettingKept(t.alias)) {
+            add(id.c_str(), L"Windows Configuration", t.title, L"gpu", L"gpu", true, false, Format(L"%lu", want),
+                L"the driver does not keep this value", true);
+            continue;
+        }
         if (t.kind == GpuTweak::Kind::RegDword) {
             if (t.perAdapter) {
                 const auto keys = DisplayAdapterKeys(t.vendor);
@@ -5733,19 +5789,20 @@ void FillTuneChecks(std::vector<gui::HealthCheck>& out, const std::atomic<bool>*
                     continue;
                 }
                 int matched = 0;
-                bool anyRead = false;
+                int readable = 0;
                 for (const auto& key : keys) {
                     DWORD value = 0;
                     DWORD size = sizeof(value);
                     if (RegGetValueW(HKEY_LOCAL_MACHINE, key.c_str(), t.regName, RRF_RT_REG_DWORD, nullptr, &value,
                                      &size) == ERROR_SUCCESS) {
-                        anyRead = true;
+                        ++readable;
                         if (value == want) ++matched;
                     }
                 }
-                add(id.c_str(), L"Windows Configuration", t.title, L"gpu", L"gpu", anyRead, matched == static_cast<int>(keys.size()),
-                    Format(L"%lu on every adapter", want),
-                    Format(L"%d of %d adapters match", matched, static_cast<int>(keys.size())), false);
+                add(id.c_str(), L"Windows Configuration", t.title, L"gpu", L"gpu", readable > 0, readable > 0 && matched == readable,
+                    Format(L"%lu on every adapter that stores it", want),
+                    readable ? Format(L"%d of %d stored values match", matched, readable) : L"not stored on an adapter",
+                    readable == 0);
             } else {
                 const bool userHive = t.regKey && (wcsstr(t.regKey, L"GameBar") || wcsstr(t.regKey, L"CurrentVersion\\GameDVR"));
                 DWORD value = 0;
@@ -6045,7 +6102,10 @@ int QuietWriteGpuPower() {
             }
             ok = nvOk && nv.Set(t.nvId, want);
         }
-        if (ok) ++wrote;
+        if (ok) {
+            RememberGpuReadback(t, want, &nv, nvOk);
+            ++wrote;
+        }
     }
     nv.Close(wrote > 0);
     if (wrote > 0) RegSetDword(HKEY_LOCAL_MACHINE, kAppRegKey, L"GpuApplied", 1);

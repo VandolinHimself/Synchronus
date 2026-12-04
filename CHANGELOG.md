@@ -1,6 +1,11 @@
 # Changelog
 
-Current release: **4.0.2**.
+Current release: **4.1.1**.
+
+## 4.1.1 — 2026-12-04
+
+- Choosing high performance or low power while a step is still running opens a small pane by the control. It names the step and shows its progress. The mode waits until that step is finished.
+- GPU settings no longer reapply on every health pass. A value the driver will not keep is left alone after one try, and a step that is still drifted after that is not started again.
 
 ## 4.0.2 — 2026-12-04
 
