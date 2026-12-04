@@ -1530,7 +1530,7 @@ StepMeta Meta(Stage s) {
         case Stage::PpmApplying:
         case Stage::PpmDone:
         case Stage::PpmFailed:
-            return {4, L"CPU Tune", L"Ultimate Performance and PPM"};
+            return {4, L"CPU Tune", L"Power plan and PPM"};
         case Stage::GpuClean:
             return {5, L"GPU Clean", L"Latest driver, graphics only"};
         case Stage::GpuPrompt:
@@ -2034,6 +2034,7 @@ public:
         CancelAllJobs();
         StopMeterThread();
         if (updateThread_.joinable()) updateThread_.join();
+        if (powerThread_.joinable()) powerThread_.join();
         healthStop_.store(true);
         if (healthThread_.joinable()) healthThread_.join();
         JoinJobs();
@@ -3031,6 +3032,10 @@ private:
     }
 
     void StartPpm(bool show = true) {
+        if (powerBusy_.load()) {
+            state_.Log(L"The power mode is still being applied.");
+            return;
+        }
         if (!JobBusy(JobId::Cpu)) {
             LaunchJob(JobId::Cpu, [this](SharedState& feed) {
                 HeldLock power;
@@ -3047,6 +3052,10 @@ private:
     }
 
     void StartGpu(bool show = true) {
+        if (powerBusy_.load()) {
+            state_.Log(L"The power mode is still being applied.");
+            return;
+        }
         if (!JobBusy(JobId::Gpu)) {
             gpuSkipped_ = false;
             LaunchJob(JobId::Gpu, [this](SharedState& feed) {
@@ -3095,6 +3104,10 @@ private:
     }
 
     void StartMemory(bool show = true) {
+        if (powerBusy_.load()) {
+            state_.Log(L"The power mode is still being applied.");
+            return;
+        }
         if (!JobBusy(JobId::Memory)) {
             LaunchJob(JobId::Memory, [this](SharedState& feed) {
                 HeldLock volume;
@@ -3111,6 +3124,10 @@ private:
     }
 
     void StartStorage(bool show = true) {
+        if (powerBusy_.load()) {
+            state_.Log(L"The power mode is still being applied.");
+            return;
+        }
         if (!JobBusy(JobId::Storage)) {
             LaunchJob(JobId::Storage, [this](SharedState& feed) {
                 HeldLock power;
@@ -3128,6 +3145,10 @@ private:
 
     // The Wi-Fi level is a power-plan value, so this step takes the same turn as CPU power and storage.
     void StartNetwork(bool show = true) {
+        if (powerBusy_.load()) {
+            state_.Log(L"The power mode is still being applied.");
+            return;
+        }
         if (!JobBusy(JobId::Network)) {
             LaunchJob(JobId::Network, [this](SharedState& feed) {
                 HeldLock power;
@@ -4227,6 +4248,16 @@ private:
         const D2D1_RECT_F bar = D2D1::RectF(pad, header.bottom + 8, w - pad, header.bottom + 14);
         const D2D1_RECT_F footer = D2D1::RectF(pad, h - pad - 28, w - pad, h - pad);
         hdrToggleRect_ = HdrToggleRect(footer);
+        powerToggleRect_ = PowerToggleRect(footer);
+        std::wstring powerMsg;
+        {
+            std::lock_guard<std::mutex> guard(powerMsgM_);
+            if (powerMsgReady_) {
+                powerMsg = std::move(powerMsg_);
+                powerMsgReady_ = false;
+            }
+        }
+        if (!powerMsg.empty()) state_.Log(powerMsg);
         const D2D1_RECT_F body = D2D1::RectF(pad, bar.bottom + 14, w - pad, footer.top - 10);
         if (stage == Stage::Fleet) {
             PumpFleet(FleetCapacity(W(body), H(body)));
@@ -4323,6 +4354,7 @@ private:
             DrawSettings(w, h, dt, wasSettings);
         }
         DrawHdrToggle(footer, dt);
+        DrawPowerToggle(footer, dt);
         if (!rd_.End()) rd_.Release();
         if (pendingBrowse_ != 0) {
             const int which = pendingBrowse_;
@@ -4417,7 +4449,8 @@ private:
         const float left = (w - pw) * 0.5f;
         const float top = (h - ph) * 0.5f;
         const D2D1_RECT_F win = D2D1::RectF(left, top, left + pw, top + ph);
-        if (interactive && clickPending_ && !PtIn(clickPos_, win) && !PtIn(clickPos_, hdrToggleRect_)) {
+        if (interactive && clickPending_ && !PtIn(clickPos_, win) && !PtIn(clickPos_, hdrToggleRect_) &&
+            !PtIn(clickPos_, powerToggleRect_)) {
             settingsOpen_ = false;
             return;
         }
@@ -4467,14 +4500,14 @@ private:
         if (toggle(405, prefs_.maintainTiming, L"Maintain timing automatically")) SetMaintain(!prefs_.maintainTiming);
         heading(L"Profile");
         const bool performance = ChosenProfile() == Profile::Performance;
-        if (toggle(406, performance, L"Performance profile: tuned power plan and timer hold")) {
+        if (toggle(406, performance, L"Tuned profile on. The footer chooses high performance or low power.")) {
             std::wstring detail;
             const Profile next = performance ? Profile::Balanced : Profile::Performance;
             SetChosenProfile(next);
             ApplyProfile(next, detail);
             RunHook(next == Profile::Performance ? L"performance" : L"balanced", L"", [](const std::wstring&) {});
         }
-        if (toggle(407, prefs_.gameBoost, L"Use Performance while a game is running")) {
+        if (toggle(407, prefs_.gameBoost, L"Use the tuned profile while a game is running")) {
             prefs_.gameBoost = !prefs_.gameBoost;
             CommitPrefs();
         }
@@ -6486,15 +6519,15 @@ private:
             L"Runs every checked step. Restore point first, then the rest in a safe order. Each step on this list also opens on its own.",
             L"Opens the health screen. It reads the live settings and lists anything that has drifted. Nothing changes until you choose a repair.",
             L"Times Sleep(1) across timer resolutions and saves a scan.",
-            L"Writes the processor power plan. Core parking and throttling are turned off.",
+            L"Writes the processor power plan for the power mode selected in the footer.",
             L"Looks up the current graphics driver and can install a clean copy.",
-            L"Turns on hardware-accelerated GPU scheduling and writes the vendor low-latency profile.",
+            L"Turns on hardware-accelerated GPU scheduling. Graphics power settings follow the footer mode.",
             L"Installs MSI Afterburner and RivaTuner, scans the card, and saves the curve.",
-            L"Sets the page file and turns memory compression off.",
-            L"Turns SysMain off and checks that TRIM is enabled.",
-            L"Lists each adapter and turns off the power-saving and interrupt-moderation options that add latency.",
+            L"Sets the page file. Memory compression follows the footer power mode.",
+            L"SysMain off, TRIM on, and drive power for the footer power mode.",
+            L"Adapter power and packet delivery for the footer power mode.",
             L"Lists the connected playback and recording devices and turns enhancements off.",
-            L"Switches between Performance and Balanced. Performance keeps the tuned plan and the timer hold.",
+            L"Performance keeps the footer power mode applied. Balanced hands the plan and the timer back.",
             L"Watches for a game and lifts Balanced to Performance until that game exits.",
             L"Compares the GPU, driver, CPU, BIOS, and Windows build with the last tune.",
             L"Times sleep, wake, CPU, memory, and the disk, and keeps the run next to the baseline.",
@@ -6773,7 +6806,7 @@ private:
             L"Prepare - restore point",
             L"Measure - Sleep(1) sweep",
             L"Hold - boot service",
-            L"CPU Tune - Ultimate + PPM",
+            L"CPU Tune - power plan + PPM",
             L"GPU Clean - latest driver, no extras",
             L"GPU Config - power & latency",
             L"Afterburner - download and scan, ~30 min",
@@ -7047,8 +7080,11 @@ private:
                 break;
             case Stage::MemoryPrompt:
                 DrawPackPrompt(B, dt, L"Pagefile and memory compression",
-                               L"Keeps a system-managed pagefile so commit never hits a zero-pagefile cliff, and "
-                               L"turns off memory compression so standby pages are not compressed on a CPU thread.",
+                               LowPower()
+                                   ? L"Keeps a system-managed pagefile so commit never hits a zero-pagefile cliff, and "
+                                     L"leaves memory compression on so standby pages are not written out to disk."
+                                   : L"Keeps a system-managed pagefile so commit never hits a zero-pagefile cliff, and "
+                                     L"turns off memory compression so standby pages are not compressed on a CPU thread.",
                                L"Continue  -  apply memory tweaks", col::violet,
                                [this] { StartMemory(); },
                                [this] { OpenHome(); });
@@ -7064,9 +7100,13 @@ private:
                 break;
             case Stage::StoragePrompt:
                 DrawPackPrompt(B, dt, L"SSD, PCIe, USB, TRIM",
-                               L"PCIe ASPM off, disks never spun down, USB selective suspend off, TRIM on, "
-                               L"SysMain/Superfetch disabled, hibernate off, write cache on, NTFS last-access "
-                               L"timestamps off. Windows Search is left running so Start-menu search still works.",
+                               LowPower()
+                                   ? L"PCIe link power saving at maximum, disks spun down after 5 idle minutes, USB "
+                                     L"selective suspend on, TRIM on, SysMain disabled, hibernate on, write cache on, "
+                                     L"NTFS last-access timestamps off. Windows Search stays on."
+                                   : L"PCIe ASPM off, disks never spun down, USB selective suspend off, TRIM on, "
+                                     L"SysMain/Superfetch disabled, hibernate off, write cache on, NTFS last-access "
+                                     L"timestamps off. Windows Search is left running so Start-menu search still works.",
                                L"Continue  -  apply storage tweaks", col::amber,
                                [this] { StartStorage(); },
                                [this] { OpenHome(); });
@@ -7713,7 +7753,8 @@ private:
                 }
             };
             lines(left, L"PERFORMANCE", col::cyan,
-                  {L"Tuned power plan stays on", L"Timer hold stays installed", L"Core parking stays off", L"The full tune writes this profile"});
+                  {L"The footer power mode stays applied", L"High performance holds the timer",
+                   L"Low power leaves the timer to Windows", L"The full tune writes this profile"});
             lines(right, L"BALANCED", col::amber,
                   {L"Power plan goes back", L"Timer hold is released", L"The rest of the tune stays", L"A game can lift this to Performance"});
             if (Button(64, D2D1::RectF(left.left + 16, left.bottom - 48, left.right - 16, left.bottom - 12), L"Use Performance", col::cyan, perf, true, dt)) {
@@ -8496,6 +8537,69 @@ private:
         }
     }
 
+    D2D1_RECT_F PowerToggleRect(const D2D1_RECT_F& footer) const {
+        const float cy = (footer.top + footer.bottom) * 0.5f;
+        return D2D1::RectF(footer.right - 86.0f, cy - 11.0f, footer.right, cy + 11.0f);
+    }
+
+    void StartPowerModeSwitch() {
+        if (powerBusy_.load()) return;
+        if (PowerBusy() || JobBusy(JobId::Gpu) || JobBusy(JobId::Memory)) {
+            state_.Log(L"A power step is still running.");
+            return;
+        }
+        const PowerMode next = LowPower() ? PowerMode::High : PowerMode::Low;
+        SetChosenPowerMode(next);
+        state_.Log(next == PowerMode::Low ? L"Applying low power\u2026" : L"Applying high performance\u2026");
+        if (powerThread_.joinable()) powerThread_.join();
+        powerBusy_.store(true);
+        powerThread_ = std::thread([this] {
+            std::wstring detail;
+            const bool ok = ApplyPowerMode(detail);
+            {
+                std::lock_guard<std::mutex> guard(powerMsgM_);
+                powerMsg_ = !detail.empty() ? detail : (ok ? L"Power mode applied." : L"The power mode could not be applied.");
+                powerMsgReady_ = true;
+            }
+            powerBusy_.store(false);
+        });
+    }
+
+    // Bottom-right of every pane, beside the HDR control on the left.
+    void DrawPowerToggle(const D2D1_RECT_F& footer, float dt) {
+        const D2D1_RECT_F r = PowerToggleRect(footer);
+        powerToggleRect_ = r;
+        const int id = 89;
+        if (hover_.size() <= static_cast<size_t>(id)) hover_.resize(static_cast<size_t>(id) + 1, 0.0f);
+        const bool over = PtIn(mouse_, r);
+        if (over) hoverButton_ = true;
+        hover_[id] = Approach(hover_[id], over ? 1.0f : 0.0f, dt, 14.0f);
+        const float hv = hover_[id];
+        const bool low = LowPower();
+        const bool busy = powerBusy_.load();
+        const D2D1_COLOR_F accent = low ? col::red : col::cyan;
+        rd_.FillRound(r, 11.0f, Alpha(accent, low ? 0.16f + 0.10f * hv : 0.20f + 0.12f * hv));
+        rd_.StrokeRound(r, 11.0f, Alpha(accent, 0.70f + 0.25f * hv), low ? 1.0f : 1.4f);
+        const float knobR = 4.2f;
+        const float kx = low ? r.left + 12.0f : r.right - 12.0f;
+        const float ky = (r.top + r.bottom) * 0.5f;
+        if (!low) rd_.Glow(D2D1::Point2F(kx, ky), 14.0f, col::cyan, 0.75f);
+        rd_.Dot(D2D1::Point2F(kx, ky), knobR, low ? col::red : col::white);
+        const D2D1_RECT_F label = low ? D2D1::RectF(r.left + 18.0f, r.top, r.right - 4.0f, r.bottom)
+                                      : D2D1::RectF(r.left + 4.0f, r.top, r.right - 20.0f, r.bottom);
+        rd_.Text(busy ? L"\u2026" : (low ? L"LOW" : L"PERF"), label, rd_.fSmall.Get(), low ? col::muted : col::text,
+                 DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        NoteTip(r, low ? L"Low power" : L"High performance",
+                busy ? L"Applying this power mode."
+                     : (low ? L"The power settings are written for the least draw. The timer is left to Windows."
+                            : L"The current tune. Clocks, links, and the timer stay awake."));
+        buttons_.push_back({id, r});
+        if (over && clickPending_ && PtIn(clickPos_, r) && !busy) {
+            StartPowerModeSwitch();
+            clickPending_ = false;
+        }
+    }
+
     // ---- particles ----
     float Rand() {
         rng_ = rng_ * 1664525u + 1013904223u;
@@ -8652,6 +8756,12 @@ private:
     std::vector<ColStat> homeCol_;
     bool settingsOpen_ = false;
     D2D1_RECT_F hdrToggleRect_{};
+    D2D1_RECT_F powerToggleRect_{};
+    std::thread powerThread_;
+    std::atomic<bool> powerBusy_{false};
+    std::mutex powerMsgM_;
+    std::wstring powerMsg_;
+    bool powerMsgReady_ = false;
     int settingsScroll_ = 0;
     int settingsMaxScroll_ = 0;
     int pendingBrowse_ = 0;

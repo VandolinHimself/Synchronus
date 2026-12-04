@@ -935,7 +935,9 @@ std::vector<HealthCheck> RunHealth(const std::atomic<bool>* cancelled) {
             c.observed = text.empty() ? L"Get-MMAgent returned nothing" : text.substr(0, 80);
             c.explanation = L"Memory compression could not be read. That is not a pass.";
         } else {
-            FinishPolicy(c, true, FlagOn(L"MemoryApplied"), off, L"MemoryCompression = False",
+            const bool wantOff = !LowPower();
+            FinishPolicy(c, true, FlagOn(L"MemoryApplied"), wantOff ? off : on,
+                         wantOff ? L"MemoryCompression = False" : L"MemoryCompression = True",
                          off ? L"MemoryCompression = False" : L"MemoryCompression = True");
         }
         push(c);
@@ -985,7 +987,9 @@ std::vector<HealthCheck> RunHealth(const std::atomic<bool>* cancelled) {
     AppendFeatureChecks(out);
     if (Stopped(cancelled)) return out;
     // Balanced leaves the power plan and the timer to Windows. Those rows are not drift.
+    // Low power still checks the plan, and leaves only the timer to Windows.
     RelaxForProfile(out);
+    RelaxForPowerMode(out);
 
     AppendHealthLog(Summarize(out).headline);
     return out;

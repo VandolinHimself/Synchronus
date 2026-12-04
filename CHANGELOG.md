@@ -1,6 +1,11 @@
 # Changelog
 
-Current release: **3.2.1**.
+Current release: **4.0.1**.
+
+## 4.0.1 — 2026-12-04
+
+- High performance is the existing tune. Low power writes the settings that draw power for the least consumption: parked cores, a 5% processor floor, no turbo, GPU idle states, PCIe and USB sleep, disk spindown, adapter power saving, memory compression on, hibernate on, and the timer left to Windows.
+- A control at the bottom right, beside HDR, switches the two modes and applies that profile. The choice is remembered, and a later full tune writes the same values. Health and the startup guard follow the selected mode.
 
 ## 3.2.1 — 2026-11-28
 

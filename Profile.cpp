@@ -346,6 +346,33 @@ Profile ActiveProfile() {
 
 void SetChosenProfile(Profile p) { SetDword(HKEY_LOCAL_MACHINE, kAppKey, L"ProfileChoice", p == Profile::Balanced ? 1 : 0); }
 
+const wchar_t* PowerModeName(PowerMode m) { return m == PowerMode::Low ? L"Low power" : L"High performance"; }
+
+PowerMode ChosenPowerMode() {
+    DWORD v = 0;
+    return GetDword(HKEY_LOCAL_MACHINE, kAppKey, L"PowerMode", v) && v == 1 ? PowerMode::Low : PowerMode::High;
+}
+
+void SetChosenPowerMode(PowerMode m) { SetDword(HKEY_LOCAL_MACHINE, kAppKey, L"PowerMode", m == PowerMode::Low ? 1 : 0); }
+
+bool LowPower() { return ChosenPowerMode() == PowerMode::Low; }
+
+void RelaxForPowerMode(std::vector<HealthCheck>& checks) {
+    if (!LowPower()) return;
+    for (auto& c : checks) {
+        if (c.id != L"timer.effective" || c.relaxed) continue;
+        if (c.status == HealthStatus::Pass || c.status == HealthStatus::Disabled ||
+            c.status == HealthStatus::Unsupported)
+            continue;
+        c.status = HealthStatus::Info;
+        c.severity = 0;
+        c.relaxed = true;
+        c.repair.clear();
+        c.expected = L"timer left to Windows";
+        c.explanation = L"Low power leaves the timer to Windows. High performance holds it again.";
+    }
+}
+
 bool ProfileRelaxes(const std::wstring& id) {
     if (id.compare(0, 6, L"power.") == 0) return true;
     return id == L"storage.ASPM" || id == L"storage.DISKIDLE" || id == L"storage.USBSUSPEND" || id == L"timer.effective" ||
@@ -394,6 +421,7 @@ std::wstring ExportSettings(const std::wstring& version) {
          ", \"gameBoost\": " + Flag(prefs.gameBoost) + ", \"gameQuiet\": " + Flag(prefs.gameQuiet) + ", \"watchHardware\": " +
          Flag(prefs.watchHardware) + "},\n";
     j += std::string("  \"profile\": \"") + (ChosenProfile() == Profile::Balanced ? "balanced" : "performance") + "\",\n";
+    j += std::string("  \"powerMode\": \"") + (ChosenPowerMode() == PowerMode::Low ? "low" : "high") + "\",\n";
     j += std::string("  \"network\": {\"power\": ") + Flag(net.power) + ", \"moderation\": " + Flag(net.moderation) +
          ", \"delivery\": " + Flag(net.delivery) + "},\n";
     j += std::string("  \"games\": {\"libraries\": ") + Flag(games.libraries) + ", \"include\": " + List(games.include) +
@@ -476,6 +504,9 @@ bool ImportSettings(const std::wstring& json, std::wstring& summary, std::wstrin
     const std::string profile = root.Str("profile");
     if (profile == "balanced") SetChosenProfile(Profile::Balanced);
     else if (profile == "performance") SetChosenProfile(Profile::Performance);
+    const std::string powerMode = root.Str("powerMode");
+    if (powerMode == "low") SetChosenPowerMode(PowerMode::Low);
+    else if (powerMode == "high") SetChosenPowerMode(PowerMode::High);
 
     summary = L"Step choices and preferences are in place.";
     const std::wstring from = FromUtf8(root.Str("version"));

@@ -78,7 +78,7 @@ gui::MeasurePlan gui::MeasurePlanFor(int fidelity) {
 
 namespace {
 
-constexpr wchar_t kVersion[] = L"3.2.1";
+constexpr wchar_t kVersion[] = L"4.0.1";
 constexpr wchar_t kProduct[] = L"Synchronus";
 constexpr wchar_t kCompany[] = L"Lucius & Wayne Systems";
 constexpr wchar_t kCompanyUrl[] = L"https://luciuswayne.com";
@@ -953,6 +953,8 @@ void WINAPI ServiceMain(DWORD, LPWSTR*) {
     bool holding = false;
     if (gui::ActiveProfile() == gui::Profile::Balanced) {
         LogLine(L"service: the Balanced profile is active; the timer is left to Windows");
+    } else if (gui::LowPower()) {
+        LogLine(L"service: low power is selected; the timer is left to Windows");
     } else {
         if (NtSetTimerResolution(g_serviceResolution, TRUE, &ignored) != 0) {
             LogLine(L"service: NtSetTimerResolution failed");
@@ -978,13 +980,15 @@ void WINAPI ServiceMain(DWORD, LPWSTR*) {
     for (;;) {
         const DWORD wait = WaitForMultipleObjects(2, waits, FALSE, 30000);
         if (wait == WAIT_OBJECT_0 || wait == WAIT_FAILED) break;
-        const bool want = gui::ActiveProfile() != gui::Profile::Balanced;
+        const bool balanced = gui::ActiveProfile() == gui::Profile::Balanced;
+        const bool low = gui::LowPower();
+        const bool want = !balanced && !low;
         if (want) {
             NtSetTimerResolution(g_serviceResolution, TRUE, &ignored);
-            if (!holding) LogLine(L"service: Performance profile; holding the timer again");
+            if (!holding) LogLine(L"service: high performance; holding the timer again");
         } else if (holding) {
             NtSetTimerResolution(g_serviceResolution, FALSE, &ignored);
-            LogLine(L"service: Balanced profile; timer released");
+            LogLine(low && !balanced ? L"service: low power; timer released" : L"service: Balanced profile; timer released");
         }
         holding = want;
         Sleep(5);
@@ -1294,6 +1298,71 @@ const PpmTweak kStorageTweaks[] = {
      0, 1600, {0x48e6b7a6, 0x50f5, 0x4782, {0xa5, 0xd4, 0x53, 0xbb, 0x8f, 0x07, 0xe2, 0x26}}, kSubUsb},
 };
 
+// Low power only replaces a value when the setting itself changes how much the
+// machine draws. Anything omitted here keeps the high-performance target.
+struct LowSetting {
+    const wchar_t* alias;
+    DWORD value;
+    const wchar_t* why;
+};
+
+const LowSetting kLowSettings[] = {
+    {L"CPMINCORES", 0,
+     L"Park idle cores. A parked core draws almost nothing, and Windows can unpark it when the work returns."},
+    {L"CPMINCORES1", 0,
+     L"The same parking floor for efficiency cores, so an idle E-core is not held awake."},
+    {L"PERFCHECK", 15,
+     L"15 ms lets the governor drop the clocks as soon as the work stops. A 5000 ms check would leave them high."},
+    {L"IDLEDEMOTE", 20,
+     L"Drop a performance state once the core is under 20% busy, instead of waiting until it is nearly idle."},
+    {L"IDLEPROMOTE", 60,
+     L"Climb back only after the core is actually busy, so a short spike does not boost."},
+    {L"PERFAUTONOMOUS", 1,
+     L"Autonomous mode lets the CPU hardware pick the efficient bin. That is the lower-power choice."},
+    {L"PROCTHROTTLEMIN", 5,
+     L"A 5% floor is the Power Saver value. The core can idle. 0% can stall the package, so it is not used."},
+    {L"PROCTHROTTLEMAX", 99,
+     L"99% keeps turbo off. That is the largest steady cut the processor plan can make."},
+    {L"PROCTHROTTLEMIN1", 5, L"The same 5% floor for efficiency cores."},
+    {L"PROCTHROTTLEMAX1", 99, L"The same 99% ceiling for efficiency cores, so those cores do not turbo either."},
+    {L"PERFBOOSTPOL", 0, L"Do not ask for boost. Boost is extra power on top of the base clock."},
+    {L"PERFBOOSTMODE", 0,
+     L"Boost stays off. Disabled is the least power this setting has; efficient boost would still raise clocks."},
+    {L"PERFEPP", 100, L"100 is the energy end of the CPPC preference. 0 is the performance end."},
+    {L"PERFEPP1", 100, L"The same energy preference for efficiency cores."},
+    {L"LATENCYHINTPERF", 0,
+     L"A multimedia latency hint must not jump the core to full clocks. 0 keeps that hint from spending power."},
+    {L"PERFDUTYCYCLING", 1, L"Duty cycling gates the clock between pieces of work instead of leaving it running."},
+    {L"PERFINCTHRESHOLD", 99, L"The core has to be almost fully busy before the clock rises."},
+    {L"PERFINCTHRESHOLD1", 99, L"The same reluctant rise for efficiency cores."},
+    {L"PERFDECPOL", 2, L"Rocket drops the clock in one step when the load leaves, instead of stepping down slowly."},
+    {L"ASPM", 2,
+     L"Maximum power savings lets the PCIe link sleep. That is the opposite of holding every lane awake."},
+    {L"DISKIDLE", 300,
+     L"Spin the disk down after 5 idle minutes. Never (0) keeps a drive drawing power all day."},
+    {L"USBSUSPEND", 1,
+     L"Selective suspend powers USB devices down between polls. Off keeps every controller awake."},
+};
+
+const LowSetting* FindLow(const wchar_t* alias) {
+    for (const auto& row : kLowSettings) {
+        if (wcscmp(row.alias, alias) == 0) return &row;
+    }
+    return nullptr;
+}
+
+DWORD PpmTarget(const PpmTweak& t) {
+    if (!gui::LowPower()) return t.target;
+    const LowSetting* row = FindLow(t.alias);
+    return row ? row->value : t.target;
+}
+
+const wchar_t* PpmWhy(const PpmTweak& t) {
+    if (!gui::LowPower()) return t.why;
+    const LowSetting* row = FindLow(t.alias);
+    return row && row->why ? row->why : t.why;
+}
+
 std::wstring CpuBrand() {
     int lim[4] = {};
     __cpuid(lim, 0x80000000);
@@ -1465,12 +1534,13 @@ bool PowerCfgWriteIndex(const GUID& sub, const GUID& setting, DWORD value, bool 
 }
 
 std::wstring FormatPpmChange(const PpmTweak& t, DWORD from, bool had) {
+    const DWORD want = PpmTarget(t);
     if (!had) {
-        if (t.unit[0] == L'\0') return Format(L"(hidden/unread)  \u2192  %lu", t.target);
-        return Format(L"(hidden/unread)  \u2192  %lu%s", t.target, t.unit);
+        if (t.unit[0] == L'\0') return Format(L"(hidden/unread)  \u2192  %lu", want);
+        return Format(L"(hidden/unread)  \u2192  %lu%s", want, t.unit);
     }
-    if (t.unit[0] == L'\0') return Format(L"%lu  \u2192  %lu", from, t.target);
-    return Format(L"%lu%s  \u2192  %lu%s", from, t.unit, t.target, t.unit);
+    if (t.unit[0] == L'\0') return Format(L"%lu  \u2192  %lu", from, want);
+    return Format(L"%lu%s  \u2192  %lu%s", from, t.unit, want, t.unit);
 }
 
 bool ActivateUltimatePerformance(std::wstring& detail) {
@@ -1491,6 +1561,25 @@ bool ActivateUltimatePerformance(std::wstring& detail) {
     }
     detail = L"could not switch the Windows power plan";
     return false;
+}
+
+bool ActivatePowerSaver(std::wstring& detail) {
+    const wchar_t* kSaver = L"a1841308-3541-4fab-bc81-f71556f20b4a";
+    if (PowerCfg(Format(L"/setactive %s", kSaver)) == 0) {
+        detail = L"Power Saver is now the active plan";
+        return true;
+    }
+    PowerCfg(Format(L"/duplicatescheme %s", kSaver));
+    if (PowerCfg(Format(L"/setactive %s", kSaver)) == 0) {
+        detail = L"duplicated Power Saver and set it active";
+        return true;
+    }
+    detail = L"could not switch to the Power Saver plan";
+    return false;
+}
+
+bool ActivateModePlan(std::wstring& detail) {
+    return gui::LowPower() ? ActivatePowerSaver(detail) : ActivateUltimatePerformance(detail);
 }
 
 bool ApplyPpmTweaks() {
@@ -1514,30 +1603,47 @@ bool ApplyPpmTweaks() {
         LocalFree(previous);
     }
 
-    Narrate(L"CPU Tune",
-            L"Switch to Ultimate Performance, then write every Processor Power Management value from the "
-            L"tuning guide: parking off, min/max 100%, PERFCHECK 5000 ms, boost mode off, increase "
-            L"threshold 85/95, increase/decrease policy Single, autonomous off. Threaded DPCs are "
-            L"disabled in the kernel so those periodic checks stop stealing slices from the game thread.");
-    ReportPhase(L"CPU TUNE", L"Ultimate Performance, PPM, ThreadDpcEnable");
-    Out(L"Applying CPU Tune: Ultimate Performance power plan, then every PPM setting, then ThreadDpcEnable=0.");
+    if (gui::LowPower()) {
+        Narrate(L"CPU Tune",
+                L"Switch to Power Saver, then write the processor settings that draw the least: idle cores may "
+                L"park, the floor is 5%, the ceiling is 99% so turbo stays off, and the energy preference is 100. "
+                L"Threaded DPCs stay disabled.");
+        ReportPhase(L"CPU TUNE", L"Power Saver, low-power PPM, ThreadDpcEnable");
+        Out(L"Applying CPU Tune: Power Saver, then the low-power PPM settings, then ThreadDpcEnable=0.");
+    } else {
+        Narrate(L"CPU Tune",
+                L"Switch to Ultimate Performance, then write every Processor Power Management value from the "
+                L"tuning guide: parking off, min/max 100%, PERFCHECK 5000 ms, boost mode off, increase "
+                L"threshold 85/95, increase/decrease policy Single, autonomous off. Threaded DPCs are "
+                L"disabled in the kernel so those periodic checks stop stealing slices from the game thread.");
+        ReportPhase(L"CPU TUNE", L"Ultimate Performance, PPM, ThreadDpcEnable");
+        Out(L"Applying CPU Tune: Ultimate Performance power plan, then every PPM setting, then ThreadDpcEnable=0.");
+    }
 
     std::vector<gui::PpmStepView> steps;
     steps.reserve(_countof(kPpmTweaks) + 2);
     {
         gui::PpmStepView s;
-        s.alias = L"ULTIMATE";
-        s.title = L"Ultimate Performance power plan";
-        s.why = L"The Ultimate Performance plan (or High Performance if this SKU lacks it) is the base the "
-                L"guide writes PPM values onto. Balanced will keep re-parking cores underneath our settings.";
-        s.change = L"SCHEME_CURRENT  \u2192  Ultimate Performance";
+        if (gui::LowPower()) {
+            s.alias = L"POWERSAVER";
+            s.title = L"Power Saver power plan";
+            s.why = L"Power Saver is the base the low-power values are written onto. Ultimate Performance would "
+                    L"keep waking cores underneath them.";
+            s.change = L"SCHEME_CURRENT  \u2192  Power Saver";
+        } else {
+            s.alias = L"ULTIMATE";
+            s.title = L"Ultimate Performance power plan";
+            s.why = L"The Ultimate Performance plan (or High Performance if this SKU lacks it) is the base the "
+                    L"guide writes PPM values onto. Balanced will keep re-parking cores underneath our settings.";
+            s.change = L"SCHEME_CURRENT  \u2192  Ultimate Performance";
+        }
         steps.push_back(std::move(s));
     }
     for (const auto& t : kPpmTweaks) {
         gui::PpmStepView s;
         s.alias = t.alias;
         s.title = t.title;
-        s.why = t.why;
+        s.why = PpmWhy(t);
         s.status = 0;
         steps.push_back(std::move(s));
     }
@@ -1559,7 +1665,7 @@ bool ApplyPpmTweaks() {
     Narrate(steps[0].title, steps[0].why);
     Dwell(1600);
     std::wstring planDetail;
-    const bool planOk = ActivateUltimatePerformance(planDetail);
+    const bool planOk = ActivateModePlan(planDetail);
     steps[0].change = planDetail;
     steps[0].status = planOk ? 2 : 3;
     PublishPpm(steps);
@@ -1592,12 +1698,12 @@ bool ApplyPpmTweaks() {
         steps[si].status = 1;
         steps[si].change = FormatPpmChange(t, from, hadAc || hadDc);
         PublishPpm(steps);
-        Narrate(t.title, t.why);
+        Narrate(t.title, PpmWhy(t));
         ReportPhase(L"CPU TUNE", Format(L"%s  %s", t.alias, steps[si].change.c_str()));
 
         Out(L"");
         Out(Format(L"  %s (%s)", t.title, t.alias));
-        Out(Format(L"    %s", t.why));
+        Out(Format(L"    %s", PpmWhy(t)));
         Out(Format(L"    %s", steps[si].change.c_str()));
 
         Dwell(t.dwellMs);
@@ -1615,12 +1721,13 @@ bool ApplyPpmTweaks() {
             RegSetDword(HKEY_LOCAL_MACHINE, kAppRegKey, Format(L"Ppm_%s_hadDc", t.alias).c_str(), 1);
         }
 
-        bool acOk = WritePowerIndex(scheme, t.subgroup, t.setting, true, t.target) ||
-                    PowerCfgWriteIndex(t.subgroup, t.setting, t.target, true);
-        bool dcOk = WritePowerIndex(scheme, t.subgroup, t.setting, false, t.target) ||
-                    PowerCfgWriteIndex(t.subgroup, t.setting, t.target, false);
+        const DWORD want = PpmTarget(t);
+        bool acOk = WritePowerIndex(scheme, t.subgroup, t.setting, true, want) ||
+                    PowerCfgWriteIndex(t.subgroup, t.setting, want, true);
+        bool dcOk = WritePowerIndex(scheme, t.subgroup, t.setting, false, want) ||
+                    PowerCfgWriteIndex(t.subgroup, t.setting, want, false);
         DWORD confirm = 0;
-        const bool confirmed = ReadPowerIndex(scheme, t.subgroup, t.setting, true, confirm) && confirm == t.target;
+        const bool confirmed = ReadPowerIndex(scheme, t.subgroup, t.setting, true, confirm) && confirm == want;
         if (!acOk && !dcOk && !confirmed) {
             Err(Format(L"  write failed for %s (API and powercfg). Continuing with the rest.", t.alias));
             steps[si].status = 3;
@@ -1674,13 +1781,23 @@ bool ApplyPpmTweaks() {
         return false;
     }
     RegSetDword(HKEY_LOCAL_MACHINE, kAppRegKey, L"PpmApplied", 1);
-    Narrate(L"PPM applied",
-            Format(L"Wrote %d processor power setting(s)%s. Periodic P-state and parking DPCs now fire at "
-                   L"most every 5 seconds. Idle power and heat will rise; uninstall restores the previous values.",
-                   wrote, failed ? Format(L", %d could not be confirmed", failed).c_str() : L""));
-    Out(Format(L"Applied %d PPM tweak(s)%s.", wrote,
-               failed ? Format(L", %d failed confirmation", failed).c_str() : L""));
-    Out(L"Higher idle power/heat is expected; uninstall restores the previous values.");
+    if (gui::LowPower()) {
+        Narrate(L"PPM applied",
+                Format(L"Wrote %d processor power setting(s)%s. Idle cores can park and turbo stays off. "
+                       L"Uninstall restores the previous values.",
+                       wrote, failed ? Format(L", %d could not be confirmed", failed).c_str() : L""));
+        Out(Format(L"Applied %d PPM tweak(s)%s.", wrote,
+                   failed ? Format(L", %d failed confirmation", failed).c_str() : L""));
+        Out(L"Lower idle power is the point of this mode; uninstall restores the previous values.");
+    } else {
+        Narrate(L"PPM applied",
+                Format(L"Wrote %d processor power setting(s)%s. Periodic P-state and parking DPCs now fire at "
+                       L"most every 5 seconds. Idle power and heat will rise; uninstall restores the previous values.",
+                       wrote, failed ? Format(L", %d could not be confirmed", failed).c_str() : L""));
+        Out(Format(L"Applied %d PPM tweak(s)%s.", wrote,
+                   failed ? Format(L", %d failed confirmation", failed).c_str() : L""));
+        Out(L"Higher idle power/heat is expected; uninstall restores the previous values.");
+    }
     Dwell(1400);
     return true;
 }
@@ -1754,12 +1871,13 @@ bool ApplyPowerTable(const PpmTweak* table, size_t count, std::vector<gui::PpmSt
         const DWORD from = hadAc ? ac : dc;
         steps[si].status = 1;
         steps[si].change = FormatPpmChange(t, from, hadAc || hadDc);
+        steps[si].why = PpmWhy(t);
         PublishPpm(steps);
-        Narrate(t.title, t.why);
+        Narrate(t.title, PpmWhy(t));
         ReportPhase(phase, Format(L"%s  %s", t.alias, steps[si].change.c_str()));
         Out(L"");
         Out(Format(L"  %s (%s)", t.title, t.alias));
-        Out(Format(L"    %s", t.why));
+        Out(Format(L"    %s", PpmWhy(t)));
         Out(Format(L"    %s", steps[si].change.c_str()));
         Dwell(t.dwellMs);
         if (hadAc && !keepSaved) {
@@ -1770,12 +1888,13 @@ bool ApplyPowerTable(const PpmTweak* table, size_t count, std::vector<gui::PpmSt
             RegSetDword(HKEY_LOCAL_MACHINE, kAppRegKey, Format(L"Pwr_%s_dc", t.alias).c_str(), dc);
             RegSetDword(HKEY_LOCAL_MACHINE, kAppRegKey, Format(L"Pwr_%s_hadDc", t.alias).c_str(), 1);
         }
-        bool acOk = WritePowerIndex(scheme, t.subgroup, t.setting, true, t.target) ||
-                    PowerCfgWriteIndex(t.subgroup, t.setting, t.target, true);
-        bool dcOk = WritePowerIndex(scheme, t.subgroup, t.setting, false, t.target) ||
-                    PowerCfgWriteIndex(t.subgroup, t.setting, t.target, false);
+        const DWORD want = PpmTarget(t);
+        bool acOk = WritePowerIndex(scheme, t.subgroup, t.setting, true, want) ||
+                    PowerCfgWriteIndex(t.subgroup, t.setting, want, true);
+        bool dcOk = WritePowerIndex(scheme, t.subgroup, t.setting, false, want) ||
+                    PowerCfgWriteIndex(t.subgroup, t.setting, want, false);
         DWORD confirm = 0;
-        const bool confirmed = ReadPowerIndex(scheme, t.subgroup, t.setting, true, confirm) && confirm == t.target;
+        const bool confirmed = ReadPowerIndex(scheme, t.subgroup, t.setting, true, confirm) && confirm == want;
         if (!acOk && !dcOk && !confirmed) {
             steps[si].status = 3;
             ++failed;
@@ -1906,9 +2025,12 @@ bool ApplyPrepareTweaks() {
 
 bool ApplyMemoryTweaks() {
     Narrate(L"Memory",
-            L"XMP/DOCP and timings live in BIOS, listed on the restart screen. In Windows we make sure a "
-            L"pagefile exists so the kernel is not forced into a zero-pagefile panic under load, and we "
-            L"turn off memory compression which trades CPU for RAM and adds jitter.");
+            gui::LowPower()
+                ? L"XMP/DOCP and timings live in BIOS, listed on the restart screen. In Windows we make sure a "
+                  L"pagefile exists, and we leave memory compression on so standby pages are not written out to disk."
+                : L"XMP/DOCP and timings live in BIOS, listed on the restart screen. In Windows we make sure a "
+                  L"pagefile exists so the kernel is not forced into a zero-pagefile panic under load, and we "
+                  L"turn off memory compression which trades CPU for RAM and adds jitter.");
     ReportPhase(L"MEMORY", L"pagefile and memory compression");
     std::vector<gui::PpmStepView> steps(2);
     steps[0].alias = L"PAGEFILE";
@@ -1919,9 +2041,15 @@ bool ApplyMemoryTweaks() {
     steps[0].change = L"AutomaticManagedPagefile  \u2192  True";
     steps[1].alias = L"MEMCOMP";
     steps[1].title = L"memory compression";
-    steps[1].why = L"The MemCompression store compresses standby pages on a CPU thread. That is extra "
-                   L"DPC work on a latency-sensitive box. Disabled here; uninstall turns it back on.";
-    steps[1].change = L"Disable-MMAgent -MemoryCompression";
+    if (gui::LowPower()) {
+        steps[1].why = L"Compression stays on. Squeezing standby pages costs a short burst of CPU and avoids "
+                       L"paging to disk, which draws more over a long idle.";
+        steps[1].change = L"Enable-MMAgent -MemoryCompression";
+    } else {
+        steps[1].why = L"The MemCompression store compresses standby pages on a CPU thread. That is extra "
+                       L"DPC work on a latency-sensitive box. Disabled here; uninstall turns it back on.";
+        steps[1].change = L"Disable-MMAgent -MemoryCompression";
+    }
     PublishPpm(steps);
     Dwell(1000);
 
@@ -1946,17 +2074,21 @@ bool ApplyMemoryTweaks() {
     PublishPpm(steps);
     Narrate(steps[1].title, steps[1].why);
     Dwell(1600);
-    const DWORD mc = RunPowerShell(L"$a = Get-MMAgent -ErrorAction SilentlyContinue; "
-                                   L"if ($a) { $script:was = [int]$a.MemoryCompression; "
-                                   L"Disable-MMAgent -MemoryCompression -ErrorAction SilentlyContinue }; "
-                                   L"exit 0",
+    const bool lowPower = gui::LowPower();
+    const DWORD mc = RunPowerShell(lowPower ? L"Enable-MMAgent -MemoryCompression -ErrorAction SilentlyContinue; exit 0"
+                                             : L"$a = Get-MMAgent -ErrorAction SilentlyContinue; "
+                                               L"if ($a) { $script:was = [int]$a.MemoryCompression; "
+                                               L"Disable-MMAgent -MemoryCompression -ErrorAction SilentlyContinue }; "
+                                               L"exit 0",
                                    40000);
     DWORD had = 0;
-    // Best-effort: remember we disabled it so uninstall can Enable-MMAgent.
-    RegSetDword(HKEY_LOCAL_MACHINE, kAppRegKey, L"MemCompDisabled", 1);
+    // Remember a disable so uninstall can Enable-MMAgent. Low power leaves compression on.
+    RegSetDword(HKEY_LOCAL_MACHINE, kAppRegKey, L"MemCompDisabled", lowPower ? 0 : 1);
     const bool ok = mc == 0;
     steps[1].status = ok ? 2 : 3;
-    steps[1].change = ok ? L"MemoryCompression  \u2192  off" : L"Disable-MMAgent failed (MMAgent cmdlet missing?)";
+    steps[1].change = ok ? (lowPower ? L"MemoryCompression  \u2192  on" : L"MemoryCompression  \u2192  off")
+                         : (lowPower ? L"Enable-MMAgent failed (MMAgent cmdlet missing?)"
+                                     : L"Disable-MMAgent failed (MMAgent cmdlet missing?)");
     PublishPpm(steps);
     Out(Format(L"  memory compression: %s", steps[1].change.c_str()));
     Dwell(600);
@@ -2008,11 +2140,18 @@ bool SetDiskWriteCache(int& enabled, int& failed) {
 }
 
 bool ApplyStorageTweaks() {
-    Narrate(L"Storage",
-            L"PCIe ASPM off, disks never spun down, USB selective suspend off, TRIM on, SysMain/Superfetch "
-            L"disabled, hibernate off, write cache on, last-access timestamps off. Indexing (Windows Search) "
-            L"is left running \u2014 killing WSearch breaks Start-menu search; disable it per-drive in "
-            L"Indexing Options if you want that extra.");
+    if (gui::LowPower()) {
+        Narrate(L"Storage",
+                L"PCIe link power saving at maximum, disks spun down after 5 idle minutes, USB selective suspend "
+                L"on, TRIM on, SysMain disabled, hibernate on, write cache on, last-access timestamps off. "
+                L"Indexing is left running so Start-menu search still works.");
+    } else {
+        Narrate(L"Storage",
+                L"PCIe ASPM off, disks never spun down, USB selective suspend off, TRIM on, SysMain/Superfetch "
+                L"disabled, hibernate off, write cache on, last-access timestamps off. Indexing (Windows Search) "
+                L"is left running \u2014 killing WSearch breaks Start-menu search; disable it per-drive in "
+                L"Indexing Options if you want that extra.");
+    }
     ReportPhase(L"STORAGE", L"SSD, PCIe, USB, TRIM, SysMain");
 
     std::vector<gui::PpmStepView> steps;
@@ -2025,7 +2164,7 @@ bool ApplyStorageTweaks() {
         s.change = change;
         steps.push_back(std::move(s));
     };
-    for (const auto& t : kStorageTweaks) add(t.alias, t.title, t.why, L"");
+    for (const auto& t : kStorageTweaks) add(t.alias, t.title, PpmWhy(t), L"");
     add(L"TRIM", L"TRIM / DisableDeleteNotify",
         L"TRIM lets the SSD erase unused blocks in the background so random writes stay fast. "
         L"DisableDeleteNotify=0 is TRIM on.",
@@ -2034,10 +2173,17 @@ bool ApplyStorageTweaks() {
         L"SysMain prefetches from disk using a background thread. On a fast NVMe that is extra I/O "
         L"and CPU for little gain. Disabled; uninstall restores the previous start type.",
         L"SysMain  \u2192  disabled");
-    add(L"HIBER", L"hibernate",
-        L"powercfg -h off deletes hiberfil.sys and stops the kernel from writing a RAM dump on sleep. "
-        L"Fast Startup (which uses hibernate) is a common source of stale GPU state.",
-        L"powercfg -h off");
+    if (gui::LowPower()) {
+        add(L"HIBER", L"hibernate",
+            L"Hibernate lets a long idle reach a near-off state instead of sitting in sleep and drawing power. "
+            L"powercfg -h on keeps that path available.",
+            L"powercfg -h on");
+    } else {
+        add(L"HIBER", L"hibernate",
+            L"powercfg -h off deletes hiberfil.sys and stops the kernel from writing a RAM dump on sleep. "
+            L"Fast Startup (which uses hibernate) is a common source of stale GPU state.",
+            L"powercfg -h off");
+    }
     add(L"WRITECACHE", L"disk write caching",
         L"Device Manager \u2192 Disk \u2192 Policies \u2192 Turn on write caching. The Pictus guide also "
         L"turns off buffer flushing (power-loss risk). We enable the cache; leave flush-off to you if you have a UPS.",
@@ -2095,8 +2241,11 @@ bool ApplyStorageTweaks() {
     PublishPpm(steps);
     Narrate(steps[i].title, steps[i].why);
     Dwell(1400);
-    const DWORD hiber = PowerCfg(L"-h off");
-    finish(i, hiber == 0, hiber == 0 ? L"hibernate off, hiberfil.sys removed" : L"powercfg -h off failed");
+    const bool hiberOn = gui::LowPower();
+    const DWORD hiber = PowerCfg(hiberOn ? L"-h on" : L"-h off");
+    finish(i, hiber == 0,
+           hiber == 0 ? (hiberOn ? L"hibernate on" : L"hibernate off, hiberfil.sys removed")
+                      : (hiberOn ? L"powercfg -h on failed" : L"powercfg -h off failed"));
 
     ++i;
     steps[i].status = 1;
@@ -2214,8 +2363,9 @@ int TellServiceProfile() {
 
 void WriteTableTargets(GUID* scheme, const PpmTweak* table, size_t count) {
     for (size_t i = 0; i < count; ++i) {
-        WritePowerIndex(scheme, table[i].subgroup, table[i].setting, true, table[i].target);
-        WritePowerIndex(scheme, table[i].subgroup, table[i].setting, false, table[i].target);
+        const DWORD want = PpmTarget(table[i]);
+        WritePowerIndex(scheme, table[i].subgroup, table[i].setting, true, want);
+        WritePowerIndex(scheme, table[i].subgroup, table[i].setting, false, want);
     }
 }
 
@@ -2229,7 +2379,7 @@ int RelaxTable(GUID* scheme, const PpmTweak* table, size_t count, const wchar_t*
         for (int pass = 0; pass < 2; ++pass) {
             const bool ac = pass == 0;
             DWORD current = 0;
-            if (!ReadPowerIndex(scheme, t.subgroup, t.setting, ac, current) || current != t.target) continue;
+            if (!ReadPowerIndex(scheme, t.subgroup, t.setting, ac, current) || current != PpmTarget(t)) continue;
             DWORD back = 0;
             bool have = false;
             if (inPlace) {
@@ -2322,7 +2472,10 @@ bool ApplyProfileImpl(gui::Profile target, std::wstring& detail) {
         detail = L"Performance. ";
         if (ppmApplied || storageApplied) detail += plan.empty() ? L"The tuned power plan is active." : L"The tuned " + plan + L" power plan is active.";
         else detail += L"The power plan has not been tuned yet. Run CPU power to tune it.";
-        if (told != 0) detail += L" The timer is held again.";
+        if (told != 0) {
+            detail += gui::LowPower() ? L" The timer stays with Windows because low power is selected."
+                                      : L" The timer is held again.";
+        }
     }
     LogLine(L"Profile: " + detail);
     return true;
@@ -2525,6 +2678,85 @@ const GpuTweak kGpuTweaks[] = {
      kDisplayClass, L"StutterMode", 0, 0, nullptr, true},
 };
 
+struct LowGpu {
+    const wchar_t* alias;
+    DWORD value;
+    const wchar_t* why;
+    const wchar_t* change;
+};
+
+const LowGpu kLowGpu[] = {
+    {L"NV_DPS", 0,
+     L"Dynamic P-states let the GPU drop to a low power bin whenever the queue is idle.",
+     L"DisableDynamicPstate  \u2192  0"},
+    {L"NV_PERFSRC", 0x3333,
+     L"0x3333 is adaptive. The driver picks the idle level instead of sitting at the maximum.",
+     L"PerfLevelSrc  \u2192  0x3333"},
+    {L"NV_PMIZER", 1,
+     L"PowerMizer on is what lets the card clock down between frames.",
+     L"PowerMizerEnable  \u2192  1"},
+    {L"NV_PMIZERAC", 0,
+     L"0 leaves the plugged-in level to the driver instead of pinning the highest bin.",
+     L"PowerMizerLevelAC  \u2192  0"},
+    {L"NV_PWR", 5,
+     L"5 is Optimal power, the lowest power mode the global NVIDIA profile exposes.",
+     L"0x1057EB71  \u2192  Optimal power"},
+    {L"NV_PWR2", 5,
+     L"The older setting id for the same switch, also Optimal power.",
+     L"0x1057E631  \u2192  Optimal power"},
+    {L"NV_P2", 1,
+     L"On forces the lower P2 state, so compute work does not hold the high clocks.",
+     L"0x50166C5E  \u2192  On"},
+    {L"NV_VSYNC", 0x47814940,
+     L"Force on caps frames at the panel. An uncapped frame rate is the largest GPU power cost while something is on screen.",
+     L"0x00A879CF  \u2192  Force on"},
+    {L"NV_ULL", 0,
+     L"Off. Ultra low latency keeps the GPU fed and awake.",
+     L"0x10835000  \u2192  Off"},
+    {L"NV_ULLCPL", 0,
+     L"The control-panel copy of ultra low latency, Off, so the UI and the driver agree.",
+     L"0x0005F543  \u2192  Off"},
+    {L"AMD_ULPS", 1,
+     L"Ultra-Low Power State lets an idle GPU power down.",
+     L"EnableUlps  \u2192  1"},
+    {L"AMD_PG", 0,
+     L"0 allows display DMA power gating. 1 is what keeps that engine awake.",
+     L"DisableDrmdmaPowerGating  \u2192  0"},
+    {L"AMD_PG2", 0,
+     L"0 allows the graphics pipe to power-gate between frames.",
+     L"DisablePowerGating  \u2192  0"},
+    {L"AMD_SLEEP", 0,
+     L"0 allows the shader clock to deep-sleep when nothing is drawing.",
+     L"PP_SclkDeepSleepDisable  \u2192  0"},
+};
+
+const LowGpu* FindLowGpu(const wchar_t* alias) {
+    for (const auto& row : kLowGpu) {
+        if (wcscmp(row.alias, alias) == 0) return &row;
+    }
+    return nullptr;
+}
+
+DWORD GpuTarget(const GpuTweak& t) {
+    if (!gui::LowPower()) return t.target;
+    const LowGpu* row = FindLowGpu(t.alias);
+    return row ? row->value : t.target;
+}
+
+bool GpuPowerDiffers(const GpuTweak& t) { return FindLowGpu(t.alias) != nullptr; }
+
+const wchar_t* GpuWhy(const GpuTweak& t) {
+    if (!gui::LowPower()) return t.why;
+    const LowGpu* row = FindLowGpu(t.alias);
+    return row && row->why ? row->why : t.why;
+}
+
+const wchar_t* GpuChange(const GpuTweak& t) {
+    if (!gui::LowPower()) return t.change;
+    const LowGpu* row = FindLowGpu(t.alias);
+    return row && row->change ? row->change : t.change;
+}
+
 // ---- NVIDIA NVAPI DRS (already-installed nvapi64.dll) --------------------
 
 using NvStatus = int;
@@ -2698,7 +2930,10 @@ void BackupRegDword(const wchar_t* tag, const wchar_t* key, const wchar_t* name)
 }
 
 bool WriteRegDwordTracked(const wchar_t* tag, const wchar_t* key, const wchar_t* name, DWORD value) {
-    BackupRegDword(tag, key, name);
+    // A later run, including a switch to the other power mode, must not replace
+    // the original value uninstall restores.
+    DWORD had = 0;
+    if (!RegGetDword(HKEY_LOCAL_MACHINE, kAppRegKey, Format(L"Gpu_%s_had", tag).c_str(), had)) BackupRegDword(tag, key, name);
     return RegSetDword(HKEY_LOCAL_MACHINE, key, name, value);
 }
 
@@ -2737,8 +2972,11 @@ bool ApplyGpuTweaks() {
     PrintGpuProbe(probe);
 
     Narrate(L"GPU driver optimization",
-            L"HAGS, overlays off, NVIDIA global 3D (max performance, high-performance filtering, "
-            L"VSync off, ultra low latency, ReBAR, P2 off) and AMD Anti-Lag / ULPS.");
+            gui::LowPower()
+                ? L"HAGS and the overlay settings stay, and the NVIDIA and AMD power settings are written for "
+                  L"the least draw: dynamic clocks, optimal power, VSync on, ULPS, and power gating."
+                : L"HAGS, overlays off, NVIDIA global 3D (max performance, high-performance filtering, "
+                  L"VSync off, ultra low latency, ReBAR, P2 off) and AMD Anti-Lag / ULPS.");
     ReportPhase(L"GPU", L"writing Windows / driver graphics settings");
     Out(L"Applying GPU driver optimization tweaks.");
 
@@ -2757,8 +2995,8 @@ bool ApplyGpuTweaks() {
         gui::PpmStepView s;
         s.alias = t->alias;
         s.title = t->title;
-        s.why = t->why;
-        s.change = t->change;
+        s.why = GpuWhy(*t);
+        s.change = GpuChange(*t);
         s.status = 0;
         steps.push_back(std::move(s));
     }
@@ -2779,14 +3017,15 @@ bool ApplyGpuTweaks() {
             return false;
         }
         const GpuTweak& t = *plan[i];
+        const DWORD want = GpuTarget(t);
         steps[i].status = 1;
         PublishPpm(steps);
-        Narrate(t.title, t.why);
-        ReportPhase(L"GPU", Format(L"%s  %s", t.alias, t.change));
+        Narrate(t.title, GpuWhy(t));
+        ReportPhase(L"GPU", Format(L"%s  %s", t.alias, GpuChange(t)));
         Out(L"");
         Out(Format(L"  %s (%s)", t.title, t.alias));
-        Out(Format(L"    %s", t.why));
-        Out(Format(L"    %s", t.change));
+        Out(Format(L"    %s", GpuWhy(t)));
+        Out(Format(L"    %s", GpuChange(t)));
         Dwell(t.dwellMs);
         if (FeedCancelled()) {
             nv.Close(wrote > 0);
@@ -2800,7 +3039,7 @@ bool ApplyGpuTweaks() {
                 int n = 0;
                 for (size_t k = 0; k < keys.size(); ++k) {
                     const std::wstring tag = Format(L"%s_%02u", t.alias, static_cast<unsigned>(k));
-                    if (WriteRegDwordTracked(tag.c_str(), keys[k].c_str(), t.regName, t.target)) ++n;
+                    if (WriteRegDwordTracked(tag.c_str(), keys[k].c_str(), t.regName, want)) ++n;
                 }
                 ok = n > 0;
                 if (ok) Out(Format(L"    wrote on %d adapter key(s).", n));
@@ -2810,24 +3049,25 @@ bool ApplyGpuTweaks() {
                 // Game Bar / GameDVR per-user copies also live under HKCU.
                 if (key && wcsstr(key, L"GameBar")) {
                     BackupRegDword(t.alias, key, t.regName);
-                    ok = RegSetDword(HKEY_CURRENT_USER, key, t.regName, t.target);
-                    WriteRegDwordTracked(Format(L"%s_LM", t.alias).c_str(), key, t.regName, t.target);
+                    ok = RegSetDword(HKEY_CURRENT_USER, key, t.regName, want);
+                    WriteRegDwordTracked(Format(L"%s_LM", t.alias).c_str(), key, t.regName, want);
                 } else if (key && wcsstr(key, L"CurrentVersion\\GameDVR")) {
-                    ok = RegSetDword(HKEY_CURRENT_USER, key, t.regName, t.target);
-                    WriteRegDwordTracked(t.alias, key, t.regName, t.target);
+                    ok = RegSetDword(HKEY_CURRENT_USER, key, t.regName, want);
+                    WriteRegDwordTracked(t.alias, key, t.regName, want);
                 } else {
                     (void)hive;
-                    ok = WriteRegDwordTracked(t.alias, key, t.regName, t.target);
+                    ok = WriteRegDwordTracked(t.alias, key, t.regName, want);
                 }
             }
         } else if (t.kind == GpuTweak::Kind::NvDrs) {
             DWORD prev = 0;
             const bool had = nvOk && nv.Get(t.nvId, prev);
-            if (had) {
+            DWORD saved = 0;
+            if (had && !RegGetDword(HKEY_LOCAL_MACHINE, kAppRegKey, Format(L"GpuDrs_%08X_had", t.nvId).c_str(), saved)) {
                 RegSetDword(HKEY_LOCAL_MACHINE, kAppRegKey, Format(L"GpuDrs_%08X", t.nvId).c_str(), prev);
                 RegSetDword(HKEY_LOCAL_MACHINE, kAppRegKey, Format(L"GpuDrs_%08X_had", t.nvId).c_str(), 1);
             }
-            ok = nvOk && nv.Set(t.nvId, t.target);
+            ok = nvOk && nv.Set(t.nvId, want);
             if (!ok) Out(L"    NVAPI SetSetting failed (driver too old, or this ID is not in the profile).");
         } else if (t.kind == GpuTweak::Kind::Service) {
             ok = DisableServiceTracked(t.serviceName);
@@ -4427,8 +4667,9 @@ int CmdProbe() {
         }
     }
     if (plan.hasWifi) {
-        Out(plan.wifiPowerReadable ? Format(L"  Wi-Fi power plan level: %u  ->  0%s", plan.wifiPowerAc,
-                                            plan.wifiPowerAc == 0 ? L"   already set" : L"")
+        const unsigned wifiWant = gui::LowPower() ? 3u : 0u;
+        Out(plan.wifiPowerReadable ? Format(L"  Wi-Fi power plan level: %u  ->  %u%s", plan.wifiPowerAc, wifiWant,
+                                            plan.wifiPowerAc == wifiWant ? L"   already set" : L"")
                                    : L"  Wi-Fi power plan level: unreadable");
     }
     Out(plan.deliveryPolicySet ? Format(L"  Windows Update sharing: download mode %u  ->  0%s", plan.deliveryMode,
@@ -5421,16 +5662,18 @@ void FillTuneChecks(std::vector<gui::HealthCheck>& out, const std::atomic<bool>*
     for (const auto& t : kPpmTweaks) {
         DWORD value = 0;
         const bool readable = haveScheme && ReadPowerIndex(scheme, t.subgroup, t.setting, true, value);
+        const DWORD want = PpmTarget(t);
         const bool classOnly = t.alias[wcslen(t.alias) - 1] == L'1';
         add((std::wstring(L"power.") + t.alias).c_str(), L"Power and Performance", t.title, L"ppm", L"cpu", readable,
-            readable && value == t.target, Format(L"%lu", t.target),
+            readable && value == want, Format(L"%lu", want),
             readable ? Format(L"%lu", value) : L"unreadable", classOnly && !readable);
     }
     for (const auto& t : kStorageTweaks) {
         DWORD value = 0;
         const bool readable = haveScheme && ReadPowerIndex(scheme, t.subgroup, t.setting, true, value);
+        const DWORD want = PpmTarget(t);
         add((std::wstring(L"storage.") + t.alias).c_str(), L"Storage", t.title, L"storage", L"storage", readable,
-            readable && value == t.target, Format(L"%lu", t.target),
+            readable && value == want, Format(L"%lu", want),
             readable ? Format(L"%lu", value) : L"unreadable", false);
     }
     if (scheme) LocalFree(scheme);
@@ -5443,12 +5686,13 @@ void FillTuneChecks(std::vector<gui::HealthCheck>& out, const std::atomic<bool>*
         if (!TweakApplies(t, gpu)) continue;
         if (stopped()) break;
         const std::wstring id = std::wstring(L"gpu.") + t.alias;
+        const DWORD want = GpuTarget(t);
         if (t.kind == GpuTweak::Kind::RegDword) {
             if (t.perAdapter) {
                 const auto keys = DisplayAdapterKeys(t.vendor);
                 if (keys.empty()) {
                     add(id.c_str(), L"Windows Configuration", t.title, L"gpu", L"gpu", false, false,
-                        Format(L"%lu", t.target), L"no matching adapter", true);
+                        Format(L"%lu", want), L"no matching adapter", true);
                     continue;
                 }
                 int matched = 0;
@@ -5459,11 +5703,11 @@ void FillTuneChecks(std::vector<gui::HealthCheck>& out, const std::atomic<bool>*
                     if (RegGetValueW(HKEY_LOCAL_MACHINE, key.c_str(), t.regName, RRF_RT_REG_DWORD, nullptr, &value,
                                      &size) == ERROR_SUCCESS) {
                         anyRead = true;
-                        if (value == t.target) ++matched;
+                        if (value == want) ++matched;
                     }
                 }
                 add(id.c_str(), L"Windows Configuration", t.title, L"gpu", L"gpu", anyRead, matched == static_cast<int>(keys.size()),
-                    Format(L"%lu on every adapter", t.target),
+                    Format(L"%lu on every adapter", want),
                     Format(L"%d of %d adapters match", matched, static_cast<int>(keys.size())), false);
             } else {
                 const bool userHive = t.regKey && (wcsstr(t.regKey, L"GameBar") || wcsstr(t.regKey, L"CurrentVersion\\GameDVR"));
@@ -5471,8 +5715,8 @@ void FillTuneChecks(std::vector<gui::HealthCheck>& out, const std::atomic<bool>*
                 DWORD size = sizeof(value);
                 const HKEY root = userHive ? HKEY_CURRENT_USER : HKEY_LOCAL_MACHINE;
                 const bool readable = RegGetValueW(root, t.regKey, t.regName, RRF_RT_REG_DWORD, nullptr, &value, &size) == ERROR_SUCCESS;
-                add(id.c_str(), L"Windows Configuration", t.title, L"gpu", L"gpu", readable, readable && value == t.target,
-                    Format(L"%lu", t.target), readable ? Format(L"%lu", value) : L"not set", false);
+                add(id.c_str(), L"Windows Configuration", t.title, L"gpu", L"gpu", readable, readable && value == want,
+                    Format(L"%lu", want), readable ? Format(L"%lu", value) : L"not set", false);
             }
         } else if (t.kind == GpuTweak::Kind::Service) {
             DWORD start = 0;
@@ -5498,8 +5742,8 @@ void FillTuneChecks(std::vector<gui::HealthCheck>& out, const std::atomic<bool>*
         } else if (t.kind == GpuTweak::Kind::NvDrs) {
             DWORD value = 0;
             const bool readable = nvOk && nv.Get(t.nvId, value);
-            add(id.c_str(), L"Windows Configuration", t.title, L"gpu", L"gpu", readable, readable && value == t.target,
-                Format(L"%lu", t.target), readable ? Format(L"%lu", value) : L"NVIDIA profile could not be read", false);
+            add(id.c_str(), L"Windows Configuration", t.title, L"gpu", L"gpu", readable, readable && value == want,
+                Format(L"%lu", want), readable ? Format(L"%lu", value) : L"NVIDIA profile could not be read", false);
         }
     }
     nv.Close(false);
@@ -5535,8 +5779,9 @@ void WriteTweaksEveryScheme(const PpmTweak* tweaks, size_t count) {
             ERROR_SUCCESS)
             break;
         for (size_t i = 0; i < count; ++i) {
-            WritePowerIndex(&scheme, tweaks[i].subgroup, tweaks[i].setting, true, tweaks[i].target);
-            WritePowerIndex(&scheme, tweaks[i].subgroup, tweaks[i].setting, false, tweaks[i].target);
+            const DWORD want = PpmTarget(tweaks[i]);
+            WritePowerIndex(&scheme, tweaks[i].subgroup, tweaks[i].setting, true, want);
+            WritePowerIndex(&scheme, tweaks[i].subgroup, tweaks[i].setting, false, want);
         }
     }
 }
@@ -5607,11 +5852,17 @@ void HardenGpuPersistent() {
 
 void HardenMemoryPersistent() {
     g_ppmDwell = false;
-    RunPowerShell(L"Disable-MMAgent -MemoryCompression -ErrorAction SilentlyContinue; exit 0", 20000);
-    RegSetDword(HKEY_LOCAL_MACHINE, kAppRegKey, L"MemCompDisabled", 1);
+    if (gui::LowPower()) {
+        RunPowerShell(L"Enable-MMAgent -MemoryCompression -ErrorAction SilentlyContinue; exit 0", 20000);
+        RegSetDword(HKEY_LOCAL_MACHINE, kAppRegKey, L"MemCompDisabled", 0);
+        LogLine(L"Memory compression is set to stay on, including from the startup guard.");
+    } else {
+        RunPowerShell(L"Disable-MMAgent -MemoryCompression -ErrorAction SilentlyContinue; exit 0", 20000);
+        RegSetDword(HKEY_LOCAL_MACHINE, kAppRegKey, L"MemCompDisabled", 1);
+        LogLine(L"Memory compression is set to stay off, including from the startup guard.");
+    }
     MarkGuard(L"GuardMemory");
     EnsureGuardTask();
-    LogLine(L"Memory compression is set to stay off, including from the startup guard.");
 }
 
 void HardenRepeatedDriftImpl(const std::wstring& kind) {
@@ -5684,9 +5935,132 @@ int CmdGuard() {
         RegSetDword(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Microsoft\\Windows\\GameDVR", L"AllowGameDVR", 0);
     }
     if (GuardFlag(L"GuardMemory")) {
-        RunPowerShell(L"Disable-MMAgent -MemoryCompression -ErrorAction SilentlyContinue; exit 0", 20000);
+        if (gui::LowPower()) RunPowerShell(L"Enable-MMAgent -MemoryCompression -ErrorAction SilentlyContinue; exit 0", 20000);
+        else RunPowerShell(L"Disable-MMAgent -MemoryCompression -ErrorAction SilentlyContinue; exit 0", 20000);
     }
     return 0;
+}
+
+// Writes one power table onto the active scheme and keeps the first-run backup.
+int QuietWriteTable(const PpmTweak* table, size_t count, const wchar_t* prefix, const wchar_t* appliedName) {
+    DWORD appliedBefore = 0;
+    const bool keepSaved = RegGetDword(HKEY_LOCAL_MACHINE, kAppRegKey, appliedName, appliedBefore) && appliedBefore != 0;
+    GUID* scheme = nullptr;
+    if (PowerGetActiveScheme(nullptr, &scheme) != ERROR_SUCCESS || !scheme) return -1;
+    int wrote = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const PpmTweak& t = table[i];
+        UnhidePowerSetting(t.subgroup, t.setting);
+        DWORD ac = 0, dc = 0;
+        const bool hadAc = ReadPowerIndex(scheme, t.subgroup, t.setting, true, ac);
+        const bool hadDc = ReadPowerIndex(scheme, t.subgroup, t.setting, false, dc);
+        if (hadAc && !keepSaved) {
+            RegSetDword(HKEY_LOCAL_MACHINE, kAppRegKey, Format(L"%s_%s_ac", prefix, t.alias).c_str(), ac);
+            RegSetDword(HKEY_LOCAL_MACHINE, kAppRegKey, Format(L"%s_%s_hadAc", prefix, t.alias).c_str(), 1);
+        }
+        if (hadDc && !keepSaved) {
+            RegSetDword(HKEY_LOCAL_MACHINE, kAppRegKey, Format(L"%s_%s_dc", prefix, t.alias).c_str(), dc);
+            RegSetDword(HKEY_LOCAL_MACHINE, kAppRegKey, Format(L"%s_%s_hadDc", prefix, t.alias).c_str(), 1);
+        }
+        const DWORD want = PpmTarget(t);
+        const bool acOk = WritePowerIndex(scheme, t.subgroup, t.setting, true, want) ||
+                          PowerCfgWriteIndex(t.subgroup, t.setting, want, true);
+        const bool dcOk = WritePowerIndex(scheme, t.subgroup, t.setting, false, want) ||
+                          PowerCfgWriteIndex(t.subgroup, t.setting, want, false);
+        DWORD confirm = 0;
+        const bool confirmed = ReadPowerIndex(scheme, t.subgroup, t.setting, true, confirm) && confirm == want;
+        if (acOk || dcOk || confirmed) ++wrote;
+    }
+    PowerSetActiveScheme(nullptr, scheme);
+    LocalFree(scheme);
+    if (wrote > 0) RegSetDword(HKEY_LOCAL_MACHINE, kAppRegKey, appliedName, 1);
+    return wrote;
+}
+
+int QuietWriteGpuPower() {
+    const gui::GpuProbeView probe = ProbeGpu();
+    NvDrs nv;
+    const bool nvOk = probe.nvidia && nv.Open();
+    int wrote = 0;
+    for (const auto& t : kGpuTweaks) {
+        if (!GpuPowerDiffers(t) || !TweakApplies(t, probe)) continue;
+        const DWORD want = GpuTarget(t);
+        bool ok = false;
+        if (t.kind == GpuTweak::Kind::RegDword) {
+            if (t.perAdapter) {
+                const auto keys = DisplayAdapterKeys(t.vendor);
+                int n = 0;
+                for (size_t k = 0; k < keys.size(); ++k) {
+                    const std::wstring tag = Format(L"%s_%02u", t.alias, static_cast<unsigned>(k));
+                    if (WriteRegDwordTracked(tag.c_str(), keys[k].c_str(), t.regName, want)) ++n;
+                }
+                ok = n > 0;
+            } else if (t.regKey && t.regName) {
+                ok = WriteRegDwordTracked(t.alias, t.regKey, t.regName, want);
+            }
+        } else if (t.kind == GpuTweak::Kind::NvDrs) {
+            DWORD prev = 0;
+            const bool had = nvOk && nv.Get(t.nvId, prev);
+            DWORD saved = 0;
+            if (had && !RegGetDword(HKEY_LOCAL_MACHINE, kAppRegKey, Format(L"GpuDrs_%08X_had", t.nvId).c_str(), saved)) {
+                RegSetDword(HKEY_LOCAL_MACHINE, kAppRegKey, Format(L"GpuDrs_%08X", t.nvId).c_str(), prev);
+                RegSetDword(HKEY_LOCAL_MACHINE, kAppRegKey, Format(L"GpuDrs_%08X_had", t.nvId).c_str(), 1);
+            }
+            ok = nvOk && nv.Set(t.nvId, want);
+        }
+        if (ok) ++wrote;
+    }
+    nv.Close(wrote > 0);
+    if (wrote > 0) RegSetDword(HKEY_LOCAL_MACHINE, kAppRegKey, L"GpuApplied", 1);
+    return wrote;
+}
+
+bool ApplyPowerModeImpl(std::wstring& detail) {
+    const bool low = gui::LowPower();
+    const bool wasBalanced = gui::ActiveProfile() == gui::Profile::Balanced;
+    gui::SetChosenProfile(gui::Profile::Performance);
+    RegSetDword(HKEY_LOCAL_MACHINE, kAppRegKey, L"Profile", 0);
+
+    const bool prevDwell = g_ppmDwell;
+    gui::Feed* prevFeed = g_feed;
+    g_ppmDwell = false;
+    g_feed = nullptr;
+
+    std::wstring planDetail;
+    const bool planOk = ActivateModePlan(planDetail);
+    const int ppm = QuietWriteTable(kPpmTweaks, _countof(kPpmTweaks), L"Ppm", L"PpmApplied");
+    const int storage = QuietWriteTable(kStorageTweaks, _countof(kStorageTweaks), L"Pwr", L"StorageApplied");
+    const int gpu = QuietWriteGpuPower();
+    if (low) {
+        RunPowerShell(L"Enable-MMAgent -MemoryCompression -ErrorAction SilentlyContinue; exit 0", 40000);
+        RegSetDword(HKEY_LOCAL_MACHINE, kAppRegKey, L"MemCompDisabled", 0);
+        PowerCfg(L"-h on");
+    } else {
+        RunPowerShell(L"Disable-MMAgent -MemoryCompression -ErrorAction SilentlyContinue; exit 0", 40000);
+        RegSetDword(HKEY_LOCAL_MACHINE, kAppRegKey, L"MemCompDisabled", 1);
+        PowerCfg(L"-h off");
+    }
+    RegSetDword(HKEY_LOCAL_MACHINE, kAppRegKey, L"MemoryApplied", 1);
+    RegSetDword(HKEY_LOCAL_MACHINE, kAppRegKey, L"StorageApplied", 1);
+    ApplyNetworkTweaks();
+    const int told = TellServiceProfile();
+    if (told < 0) {
+        if (low) StopInstalledService();
+        else StartServiceNamed(kServiceName);
+    }
+
+    g_ppmDwell = prevDwell;
+    g_feed = prevFeed;
+
+    detail = low ? L"Low power. Power Saver, parked cores, GPU idle states, adapter sleep, and the timer left to Windows."
+                 : L"High performance. Ultimate Performance, awake clocks and links, and the timer hold.";
+    if (!planDetail.empty()) detail += L" " + planDetail + L".";
+    if (wasBalanced) detail += L" The tuned profile is on, so these values stay applied.";
+    if (ppm < 0) detail += L" The processor plan could not be written.";
+    if (gpu == 0 && (ProbeGpu().nvidia || ProbeGpu().amd)) detail += L" No graphics power setting changed.";
+    (void)storage;
+    LogLine(L"Power mode: " + detail);
+    return planOk || ppm > 0;
 }
 
 }  // namespace
@@ -5696,6 +6070,7 @@ void AppendTuneChecks(std::vector<HealthCheck>& out, const std::atomic<bool>* ca
     FillTuneChecks(out, cancelled);
 }
 bool ApplyProfile(Profile p, std::wstring& detail) { return ApplyProfileImpl(p, detail); }
+bool ApplyPowerMode(std::wstring& detail) { return ApplyPowerModeImpl(detail); }
 }  // namespace gui
 
 static bool LooksLikeCli(const std::vector<std::wstring>& args, const Options& opts) {

@@ -99,6 +99,21 @@ bool ApplyProfile(Profile p, std::wstring& detail);
 bool ProfileRelaxes(const std::wstring& checkId);
 void RelaxForProfile(std::vector<HealthCheck>& checks);
 
+// High performance is the existing tune. Low power rewrites the settings that
+// draw power — clocks, links, idle states, and the timer — for the least draw.
+// The choice is remembered and is what a later tune writes.
+enum class PowerMode : int { High = 0, Low = 1 };
+
+const wchar_t* PowerModeName(PowerMode m);
+PowerMode ChosenPowerMode();
+void SetChosenPowerMode(PowerMode m);
+bool LowPower();
+// Applies the selected mode's power settings now. The tuned profile is turned on
+// so Balanced does not immediately hand those values back.
+bool ApplyPowerMode(std::wstring& detail);
+// Low power leaves the timer to Windows. The power values themselves are still checked.
+void RelaxForPowerMode(std::vector<HealthCheck>& checks);
+
 // ------------------------------------------------- export, import, sharing
 // Step choices and preferences only. No folders, no user name, no device ids.
 std::wstring ExportSettings(const std::wstring& version);

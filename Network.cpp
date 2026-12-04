@@ -135,6 +135,62 @@ bool LabelContradicts(const Rule& rule, const std::wstring& label) {
            l.find(L"dynamic") != std::wstring::npos;
 }
 
+int SavingScore(const std::wstring& label) {
+    if (label.empty()) return 25;
+    const std::wstring l = Lower(label);
+    auto has = [&](const wchar_t* s) { return l.find(s) != std::wstring::npos; };
+    if (has(L"maximum performance") || has(L"max performance") || has(L"highest performance") || has(L"no smps") ||
+        has(L"disabled") || has(L"disable") || l == L"off" || has(L"never"))
+        return 0;
+    if (has(L"maximum power") || has(L"max power") || has(L"highest power") || has(L"static")) return 100;
+    if (has(L"medium") || has(L"dynamic")) return 70;
+    if (has(L"low power") || has(L"enabled") || has(L"enable") || l == L"on" || has(L"auto") || has(L"adaptive") ||
+        has(L"allow") || has(L"sleep"))
+        return 50;
+    return 30;
+}
+
+// The driver's own list, scored toward the value that draws the least. The name
+// of each enum entry is the value the adapter stores.
+std::wstring PickSavingValue(const std::wstring& adapterKey, const Rule& rule) {
+    const std::wstring enumKey = adapterKey + L"\\Ndi\\params\\" + rule.keyword + L"\\enum";
+    HKEY key = nullptr;
+    std::wstring best;
+    int bestScore = -1;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, enumKey.c_str(), 0, KEY_READ, &key) == ERROR_SUCCESS) {
+        wchar_t name[128];
+        BYTE data[512];
+        for (DWORD i = 0;; ++i) {
+            DWORD nameLen = _countof(name);
+            DWORD dataLen = sizeof(data);
+            DWORD type = 0;
+            if (RegEnumValueW(key, i, name, &nameLen, nullptr, &type, data, &dataLen) != ERROR_SUCCESS) break;
+            std::wstring label;
+            if (type == REG_SZ && dataLen >= sizeof(wchar_t)) {
+                const wchar_t* text = reinterpret_cast<const wchar_t*>(data);
+                size_t n = 0;
+                const size_t chars = dataLen / sizeof(wchar_t);
+                while (n < chars && text[n]) ++n;
+                label.assign(text, n);
+            }
+            const int score = SavingScore(label);
+            if (score > bestScore) {
+                bestScore = score;
+                best = name;
+            }
+        }
+        RegCloseKey(key);
+    }
+    if (bestScore > 0 && !best.empty()) return best;
+    if (wcscmp(rule.keyword, L"MIMOPowerSaveMode") == 0) return L"1";
+    if (wcscmp(rule.target, L"0") == 0) return L"1";
+    return rule.target;
+}
+
+DWORD WifiPowerTarget() { return LowPower() ? 3u : 0u; }
+
+const wchar_t* WifiPowerLabel() { return LowPower() ? L"Maximum Power Saving" : L"Maximum Performance"; }
+
 std::wstring Shown(const std::wstring& adapterKey, const wchar_t* keyword, const std::wstring& value) {
     if (value.empty()) return L"(driver default)";
     bool listed = true;
@@ -175,20 +231,26 @@ std::vector<NetAdapter> Adapters(const NetOptions& options) {
             if (rule.group == 1 && !options.moderation) continue;
             const std::wstring paramKey = a.key + L"\\Ndi\\params\\" + rule.keyword;
             if (!KeyExists(HKEY_LOCAL_MACHINE, paramKey.c_str())) continue;
+            const bool saving = LowPower() && (rule.group == 0 || wcscmp(rule.keyword, L"*InterruptModeration") == 0);
+            const std::wstring target = saving ? PickSavingValue(a.key, rule) : std::wstring(rule.target);
             bool listed = true;
-            const std::wstring label = EnumLabel(a.key, rule.keyword, rule.target, listed);
-            if (!listed || LabelContradicts(rule, label)) continue;
+            const std::wstring label = EnumLabel(a.key, rule.keyword, target.c_str(), listed);
+            if (!listed) continue;
+            if (!saving && LabelContradicts(rule, label)) continue;
+            if (saving && !label.empty() && SavingScore(label) <= 0) continue;
             Live live = ReadLive(a.key, rule.keyword);
             std::wstring current = live.text;
             if (!live.exists) GetSz(HKEY_LOCAL_MACHINE, paramKey.c_str(), L"default", current);
             NetChange c;
             c.keyword = rule.keyword;
             c.title = rule.title;
-            c.why = rule.why;
+            c.why = saving ? (std::wstring(rule.title) +
+                              L" is set to the choice on this adapter that draws the least. A sleeping link or a batched interrupt uses less power than one that stays awake for every packet.")
+                           : std::wstring(rule.why);
             c.group = rule.group;
             c.from = current;
-            c.to = rule.target;
-            c.already = current == rule.target;
+            c.to = target;
+            c.already = current == target;
             a.changes.push_back(std::move(c));
         }
         out.push_back(std::move(a));
@@ -314,7 +376,8 @@ NetPlan PlanNetwork(const NetOptions& options) {
         plan.wifiPowerReadable = true;
         plan.wifiPowerAc = value;
     }
-    if (plan.hasWifi && options.power && !options.skipPlan && plan.wifiPowerReadable && plan.wifiPowerAc != 0) ++plan.pending;
+    if (plan.hasWifi && options.power && !options.skipPlan && plan.wifiPowerReadable && plan.wifiPowerAc != WifiPowerTarget())
+        ++plan.pending;
     DWORD mode = 0;
     if (GetDword(HKEY_LOCAL_MACHINE, kDeliveryKey, kDeliveryName, mode)) {
         plan.deliveryPolicySet = true;
@@ -327,9 +390,12 @@ NetPlan PlanNetwork(const NetOptions& options) {
 bool ApplyNetwork(const StepIo& io, const NetOptions& options) {
     Steps steps(io);
     steps.Narrate(L"Network",
-                  L"Turns off the power saving and packet batching that delay a packet, on each adapter that has "
-                  L"those settings. Nothing is restarted, so the connection stays up. The adapters pick the "
-                  L"changes up at the next restart.");
+                  LowPower()
+                      ? L"Turns on the power saving each adapter offers, and lets interrupt moderation batch packets. "
+                        L"Nothing is restarted, so the connection stays up. The adapters pick the changes up at the next restart."
+                      : L"Turns off the power saving and packet batching that delay a packet, on each adapter that has "
+                        L"those settings. Nothing is restarted, so the connection stays up. The adapters pick the "
+                        L"changes up at the next restart.");
     steps.Phase(L"NETWORK", L"reading the adapters");
     steps.Out(L"Applying network settings. Adapter changes take effect at the next restart.");
 
@@ -352,9 +418,11 @@ bool ApplyNetwork(const StepIo& io, const NetOptions& options) {
     }
     if (plan.hasWifi && options.power && !options.skipPlan && plan.wifiPowerReadable) {
         steps.Add(L"WIFIPOWER", L"Wi-Fi power plan setting",
-                  L"The power plan has its own Wi-Fi power saving level. Maximum Performance tells the radio not "
-                  L"to doze. This one applies at once.",
-                  Fmt(L"%lu  \u2192  0 (Maximum Performance)", plan.wifiPowerAc));
+                  LowPower() ? L"The power plan has its own Wi-Fi power saving level. Maximum Power Saving lets the "
+                               L"radio doze between beacons. This one applies at once."
+                             : L"The power plan has its own Wi-Fi power saving level. Maximum Performance tells the radio not "
+                               L"to doze. This one applies at once.",
+                  Fmt(L"%lu  \u2192  %lu (%s)", plan.wifiPowerAc, WifiPowerTarget(), WifiPowerLabel()));
         rows.push_back({0, 0, 1});
     }
     if (options.delivery) {
@@ -401,9 +469,10 @@ bool ApplyNetwork(const StepIo& io, const NetOptions& options) {
                 if (hadAc) SetDword(HKEY_LOCAL_MACHINE, kAppKey, L"Net_WifiPower_ac", ac);
                 if (hadDc) SetDword(HKEY_LOCAL_MACHINE, kAppKey, L"Net_WifiPower_dc", dc);
             }
-            ok = WriteWifiPower(0, 0, true, true);
-            DWORD confirm = 1;
-            ok = ok && ReadWifiPower(true, confirm) && confirm == 0;
+            const DWORD want = WifiPowerTarget();
+            ok = WriteWifiPower(want, want, true, true);
+            DWORD confirm = want == 0 ? 1 : 0;
+            ok = ok && ReadWifiPower(true, confirm) && confirm == want;
             if (ok) ++wrote;
         } else {
             if (!ValueExists(HKEY_LOCAL_MACHINE, kAppKey, L"Net_Delivery_saved")) {
@@ -526,10 +595,13 @@ void AppendNetworkChecks(std::vector<HealthCheck>& out, const std::atomic<bool>*
                 else off += (off.empty() ? L"" : L", ") + c.title;
             }
             if (!total) continue;
+            const bool low = LowPower();
             HealthCheck c = MakeCheck(L"network." + a.guid + (group == 0 ? L".power" : L".queue"), kCategory,
-                                      kind + (group == 0 ? L" power saving off" : L" packet delivery"));
+                                      kind + (group == 0 ? (low ? L" power saving on" : L" power saving off") : L" packet delivery"));
             Finish(c, true, match == total, group == 0 ? options.power : options.moderation,
-                   group == 0 ? L"every power-saving setting off" : L"interrupt moderation off, receive side scaling on",
+                   group == 0 ? (low ? L"every power-saving setting on" : L"every power-saving setting off")
+                              : (low ? L"interrupt moderation on, receive side scaling on"
+                                     : L"interrupt moderation off, receive side scaling on"),
                    match == total ? Fmt(L"%d of %d set", match, total) : Fmt(L"%d of %d set; not set: %s", match, total, off.c_str()));
             c.explanation += L" Adapter: " + a.name + L".";
             out.push_back(std::move(c));
@@ -538,8 +610,10 @@ void AppendNetworkChecks(std::vector<HealthCheck>& out, const std::atomic<bool>*
     if (stopped()) return;
     if (plan.hasWifi) {
         HealthCheck c = MakeCheck(L"network.wifipower", kCategory, L"Wi-Fi power plan setting");
-        Finish(c, plan.wifiPowerReadable, plan.wifiPowerReadable && plan.wifiPowerAc == 0, options.power,
-               L"0 (Maximum Performance)", plan.wifiPowerReadable ? Fmt(L"%u", plan.wifiPowerAc) : L"unreadable");
+        const DWORD want = WifiPowerTarget();
+        Finish(c, plan.wifiPowerReadable, plan.wifiPowerReadable && plan.wifiPowerAc == want, options.power,
+               Fmt(L"%lu (%s)", want, WifiPowerLabel()),
+               plan.wifiPowerReadable ? Fmt(L"%u", plan.wifiPowerAc) : L"unreadable");
         out.push_back(std::move(c));
     }
     HealthCheck d = MakeCheck(L"network.delivery", kCategory, L"Update sharing with other PCs");
